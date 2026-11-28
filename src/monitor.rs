@@ -304,11 +304,13 @@ pub const STREAM_PROTO: u32 = 2;
 pub const STREAM_MIN_PROTO: u32 = 2;
 
 /// What a v0.2.8 bot sends, as `Hello.caps`. A Lab ignores words it does not
-/// know.
+/// know. `close_on_stop`: a restart and a stop, disable or remove of one
+/// strategy close what it holds at market (engine, 2026-11-28); a Lab says
+/// so in its confirms, and keeps the old warning for a bot without it.
 pub const STREAM_CAPS: &[&str] = &[
     "state", "bot", "series", "order_move", "slot", "watch", "px", "managed", "kept_check", "held", "mid",
     "changed_ms", "rev", "resync", "logs_level", "log_seq", "beat", "entries_gated", "spawn_epoch",
-    "reason_args", "account", "collector",
+    "reason_args", "account", "collector", "close_on_stop",
 ];
 
 /// First frame of every v2 connection.
