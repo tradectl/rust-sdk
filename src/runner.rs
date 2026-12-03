@@ -445,7 +445,13 @@ pub fn trunc5(v: f64) -> String {
 /// is added by the global formatter (WS-event time in replay, wall-clock
 /// otherwise) — emitting one here would double-stamp the line.
 pub fn log_order(cid: &str, name: &str, symbol: &str, msg: impl std::fmt::Display) {
-    log::info!("[{}][{}/{}] {}", cid, name, symbol, msg);
+    log_order_at(log::Level::Info, cid, name, symbol, msg);
+}
+
+/// [`log_order`] at a chosen level. Paper strategies log their order lines at
+/// DEBUG, so the Lab's log strip (INFO and above) shows live orders only.
+pub fn log_order_at(level: log::Level, cid: &str, name: &str, symbol: &str, msg: impl std::fmt::Display) {
+    log::log!(level, "[{}][{}/{}] {}", cid, name, symbol, msg);
 }
 
 /// Telegram-mirror log: `[TG] message`. Strips Telegram-Markdown `\_`
@@ -468,7 +474,19 @@ pub fn log_placed(
     qty: impl std::fmt::Display, price_str: &str,
     elapsed_ms: u128,
 ) {
-    log_order(cid, name, symbol, format_args!(
+    log_placed_at(log::Level::Info, cid, name, symbol, side, order_type, qty, price_str, elapsed_ms);
+}
+
+/// [`log_placed`] at a chosen level (see [`log_order_at`]).
+#[allow(clippy::too_many_arguments)]
+pub fn log_placed_at(
+    level: log::Level,
+    cid: &str, name: &str, symbol: &str,
+    side: &str, order_type: &str,
+    qty: impl std::fmt::Display, price_str: &str,
+    elapsed_ms: u128,
+) {
+    log_order_at(level, cid, name, symbol, format_args!(
         "[{}ms] placed {} {} {}{}", elapsed_ms, side, order_type, qty, price_str
     ));
 }
@@ -502,7 +520,12 @@ pub fn log_edited(
 
 /// `[cid][name/symbol][Xms] canceled`
 pub fn log_canceled(cid: &str, name: &str, symbol: &str, elapsed_ms: u128) {
-    log_order(cid, name, symbol, format_args!("[{}ms] canceled", elapsed_ms));
+    log_canceled_at(log::Level::Info, cid, name, symbol, elapsed_ms);
+}
+
+/// [`log_canceled`] at a chosen level (see [`log_order_at`]).
+pub fn log_canceled_at(level: log::Level, cid: &str, name: &str, symbol: &str, elapsed_ms: u128) {
+    log_order_at(level, cid, name, symbol, format_args!("[{}ms] canceled", elapsed_ms));
 }
 
 /// `[cid][name/symbol] processing KIND order update: status=STATUS`

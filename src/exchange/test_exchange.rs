@@ -419,6 +419,7 @@ impl MarketAdapter for TestExchange {
         }
         Ok(())
     }
+    async fn cancel_order_answer(&self, symbol: &str, order_id: &str) -> ExchangeResult<Option<Order>> { self.cancel_order(symbol, order_id).await.map(|()| None) }
 
     async fn edit_order(
         &self,
@@ -478,6 +479,7 @@ impl MarketAdapter for TestExchange {
         self.order_update_cbs.write().unwrap().push((id, cb));
         id
     }
+    fn on_order_update_for(&self, symbol: &str, cb: OrderUpdateCallback) -> CallbackId { let want = symbol.to_string(); self.on_order_update(Box::new(move |o| if o.symbol == want { cb(o) })) }
 
     fn off_order_update(&self, id: CallbackId) {
         self.order_update_cbs.write().unwrap().retain(|(cb_id, _)| *cb_id != id);
