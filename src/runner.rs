@@ -454,6 +454,13 @@ pub fn log_order_at(level: log::Level, cid: &str, name: &str, symbol: &str, msg:
     log::log!(level, "[{}][{}/{}] {}", cid, name, symbol, msg);
 }
 
+/// Whether [`log_order_at`] at `level` writes anything: asked of this
+/// module's target, the one its lines carry, so a per-target filter is read
+/// as it applies to them. Lets a caller skip building a line nobody reads.
+pub fn order_log_enabled(level: log::Level) -> bool {
+    log::log_enabled!(level)
+}
+
 /// Telegram-mirror log: `[TG] message`. Strips Telegram-Markdown `\_`
 /// escapes from the body — the on-wire Telegram message keeps them; only
 /// the human-facing log shows the unescaped form.
