@@ -1052,7 +1052,9 @@ impl MonitorBroadcaster {
             else {
                 return false;
             };
-            let mut rows = (*e.rows).clone();
+            // In place unless a reader holds the rows (then it keeps its copy):
+            // a chase ack used to copy the whole order list under this lock.
+            let rows = Arc::make_mut(&mut e.rows);
             let row = &mut rows.orders[i];
             row["price"] = serde_json::json!(mv.price);
             row["qty"] = serde_json::json!(mv.qty);
@@ -1062,7 +1064,6 @@ impl MonitorBroadcaster {
             }
             mv.rev = self.next_rev();
             rows.rev = mv.rev;
-            e.rows = Arc::new(rows);
             e.body = None;
         }
         mv.slot = slot;
@@ -1786,6 +1787,29 @@ mod tests {
         m.publish_orders(a, task("BTCUSDT", 2));
         let revs: Vec<u64> = std::iter::from_fn(|| rx.try_recv().ok()).map(|s| json(&s)["rev"].as_u64().unwrap()).collect();
         assert_eq!(revs, vec![1, 2, 4], "the move took rev 3");
+    }
+
+    /// A chase ack moves its row in place: no copy of the task's order list
+    /// under the bot-wide registry lock (R16), unless a reader holds the
+    /// rows, which then keeps exactly what it took.
+    /// MUTATION: clone the rows again in `publish_move`. RED.
+    #[test]
+    fn an_order_move_copies_no_rows_nobody_holds() {
+        let m = MonitorBroadcaster::new();
+        let slot = m.orders_slot();
+        m.publish_orders(slot, task("BTCUSDT", 2));
+        let rows_ptr = |m: &MonitorBroadcaster| {
+            let t = m.tasks.lock().unwrap();
+            Arc::as_ptr(&t.by_slot[&slot].rows)
+        };
+        let before = rows_ptr(&m);
+        assert!(m.publish_move(slot, mv("o1", 3.5)));
+        assert_eq!(rows_ptr(&m), before, "the rows were copied for a move nobody else held");
+
+        let held = m.tasks.lock().unwrap().by_slot[&slot].rows.clone();
+        assert!(m.publish_move(slot, mv("o1", 4.5)));
+        assert_eq!(held.orders[1]["price"], 3.5, "a reader keeps what it took");
+        assert_eq!(snapshot_tasks(&m)[0]["orders"][1]["price"], 4.5);
     }
 
     /// A move updates the registry with no client connected, so a later

@@ -217,8 +217,17 @@ impl OrderTracker {
     /// against. The `"_"` single-entry slot sentinel maps back to `None` so the
     /// strategy sees the same `entry_id` it placed with.
     pub fn entry_orders_for_symbol(&self, symbol: &str) -> Vec<EntryOrder> {
-        let Some(sm) = self.orders.get(symbol) else { return Vec::new() };
-        sm.iter()
+        let mut out = Vec::new();
+        self.fill_entry_orders_for_symbol(symbol, &mut out);
+        out
+    }
+
+    /// [`Self::entry_orders_for_symbol`] into `out` (cleared first), so a
+    /// caller asking on every tick keeps one buffer.
+    pub fn fill_entry_orders_for_symbol(&self, symbol: &str, out: &mut Vec<EntryOrder>) {
+        out.clear();
+        let Some(sm) = self.orders.get(symbol) else { return };
+        out.extend(sm.iter()
             .filter_map(|(cid, order)| {
                 let meta = self.entry_metadata.get(cid)?;
                 if !matches!(order.status, OrderStatus::New | OrderStatus::PartiallyFilled) {
@@ -240,7 +249,7 @@ impl OrderTracker {
                     filled: order.filled_quantity,
                 })
             })
-            .collect()
+            );
     }
 
     // ── Event Callbacks ──────────────────────────────────────────

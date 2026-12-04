@@ -150,6 +150,12 @@ pub trait MarketAdapter: Send + Sync {
     // ── Order Operations ─────────────────────────────────────────
     async fn place_order(&self, request: &OrderRequest) -> ExchangeResult<Order>;
     async fn cancel_order(&self, symbol: &str, order_id: &str) -> ExchangeResult<()>;
+    /// [`Self::cancel_order`], plus the venue's answer when it states the
+    /// order's end: status `Canceled` and the quantity that filled. A venue
+    /// whose answer does not say returns `Ok(None)` after the cancel, and the
+    /// caller waits for the order-update stream, as after a plain cancel. A
+    /// delegating wrapper forwards it.
+    async fn cancel_order_answer(&self, symbol: &str, order_id: &str) -> ExchangeResult<Option<Order>>;
     async fn edit_order(
         &self,
         symbol: &str,
@@ -167,6 +173,11 @@ pub trait MarketAdapter: Send + Sync {
 
     // ── Order Tracking (Push) ────────────────────────────────────
     fn on_order_update(&self, cb: OrderUpdateCallback) -> CallbackId;
+    /// Order updates of `symbol` only. An adapter with a routed registry
+    /// calls only that symbol's callbacks (then the all-symbol ones); one
+    /// without wraps `cb` in a symbol filter on its all-symbol list. Removed
+    /// with [`Self::off_order_update`], like any other.
+    fn on_order_update_for(&self, symbol: &str, cb: OrderUpdateCallback) -> CallbackId;
     fn off_order_update(&self, id: CallbackId);
 
     // ── Account ──────────────────────────────────────────────────
