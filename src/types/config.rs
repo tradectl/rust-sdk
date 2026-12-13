@@ -693,6 +693,12 @@ pub struct ApiConfig {
     /// uncompressed. Read at bootstrap. Default: false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ws_compression: bool,
+    /// Book an entry that filled in one trade from `TRADE_LITE`, which
+    /// Binance USD-M sends ahead of `ORDER_TRADE_UPDATE`, so its take-profit
+    /// goes out sooner. Other venues and markets ignore it. Read at
+    /// bootstrap. Default: false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trade_lite: bool,
     /// Lower a symbol's leverage to the exchange's maximum for it: at
     /// subscribe time, and when an order is refused with -2027. Never
     /// raises it. Default: true (`false` turns it off).
@@ -955,6 +961,7 @@ impl Default for ApiConfig {
             passphrase: None,
             ws: false,
             ws_compression: false,
+            trade_lite: false,
             auto_adjust_leverage: true,
             hedge_mode: None,
             env: None,
@@ -2480,6 +2487,16 @@ mod leverage_tests {
         let a = api(r#"{"wsCompression":true}"#).unwrap();
         assert!(a.ws_compression);
         assert_eq!(serde_json::to_value(&a).unwrap()["wsCompression"], true);
+    }
+
+    #[test]
+    fn trade_lite_is_off_unless_asked_and_written_only_when_on() {
+        let a = api("{}").unwrap();
+        assert!(!a.trade_lite);
+        assert!(serde_json::to_value(&a).unwrap().get("tradeLite").is_none());
+        let a = api(r#"{"tradeLite":true}"#).unwrap();
+        assert!(a.trade_lite);
+        assert_eq!(serde_json::to_value(&a).unwrap()["tradeLite"], true);
     }
 
     #[test]
