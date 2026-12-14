@@ -5,6 +5,7 @@ pub mod runner;
 pub mod logging;
 pub mod paths;
 pub mod bot_state;
+pub mod coin;
 pub mod strat_id;
 pub mod reader;
 pub mod license;
