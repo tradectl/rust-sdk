@@ -4,7 +4,7 @@
 /// Longest first: `FDUSD` before `USD`.
 const QUOTES: &[&str] = &["FDUSD", "USDT", "USDC", "BUSD", "TUSD", "USD"];
 /// Coins that end like a quote, when they stand alone.
-const STABLES: &[&str] = &["FDUSD", "BUSD", "TUSD", "PYUSD", "RLUSD", "GUSD", "AUSD", "SUSD", "BFUSD"];
+const STABLES: &[&str] = &["FDUSD", "BUSD", "TUSD", "PYUSD", "RLUSD", "GUSD", "AUSD", "SUSD", "BFUSD", "XUSD", "LUSD", "CRVUSD"];
 /// What may follow the coin after a separator: `PEPE-USDT-SWAP`, `ETH-BTC`.
 const AFTER: &[&str] = &["FDUSD", "USDT", "USDC", "BUSD", "TUSD", "USD", "PERP", "SWAP", "BTC", "ETH", "EUR"];
 /// Venues list cheap coins by the thousand: `1000PEPEUSDT`, `1MBABYDOGEUSDT`.
@@ -21,7 +21,8 @@ pub fn lots_of(coin: &str) -> Vec<String> {
 /// display_name`, "ETH/BTC"), or the symbol where there is none; unlike
 /// [`coin_of`] it is known to be a pair, so any quote may follow a separator.
 pub fn pair_coin(name: &str) -> Option<String> {
-    if let Some((base, _)) = name.split_once('/').filter(|(b, _)| !b.is_empty()) {
+    let base = name.split_once(['/', '-']).map(|(b, _)| b).filter(|b| !b.is_empty() && b.chars().all(char::is_alphanumeric));
+    if let Some(base) = base {
         return Some(base.to_uppercase());
     }
     coin_of(name).or_else(|| {
@@ -74,6 +75,7 @@ mod tests {
             ("USDT", "USDT"),
             ("FDUSDUSDT", "FDUSD"),
             ("busd", "BUSD"),
+            ("XUSD-USDT", "XUSD"),
             ("BUSDT", "B"),
             ("KAVAUSDT", "KAVA"),
             ("kavausdt", "KAVA"),
@@ -89,7 +91,7 @@ mod tests {
     fn a_pair_of_the_venue_has_a_coin_whatever_its_quote() {
         for (name, coin) in [
             ("ETH/BTC", "ETH"), ("PEPE/EUR", "PEPE"), ("XUSD/USDT", "XUSD"), ("kPEPE/USDC", "KPEPE"),
-            ("BTC-TRY", "BTC"), ("BTC-USDG", "BTC"), ("BTC-USDT-SWAP", "BTC"), ("BTCUSDT", "BTC"),
+            ("BTC-TRY", "BTC"), ("XUSDX-USDT", "XUSDX"), ("AUSDUSD-USDT", "AUSDUSD"), ("BTC-USDG", "BTC"), ("BTC-USDT-SWAP", "BTC"), ("BTCUSDT", "BTC"),
         ] {
             assert_eq!(pair_coin(name).as_deref(), Some(coin), "{name}");
         }
