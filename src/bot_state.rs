@@ -491,10 +491,13 @@ impl BotState {
     /// momentary contention that the next poll resolves. Never blocks the
     /// async runtime, so it is safe to call from inside an axum handler.
     pub fn try_get_positions(&self) -> Vec<PositionSnapshot> {
-        self.positions
-            .try_read()
-            .map(|p| p.values().cloned().collect())
-            .unwrap_or_default()
+        self.try_positions().unwrap_or_default()
+    }
+
+    /// [`Self::try_get_positions`], with `None` for "locked right now", which
+    /// is not "no positions".
+    pub fn try_positions(&self) -> Option<Vec<PositionSnapshot>> {
+        self.positions.try_read().map(|p| p.values().cloned().collect()).ok()
     }
 
     /// Non-blocking clone of bot metadata, for the sync status path.
