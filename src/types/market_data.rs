@@ -40,6 +40,9 @@ pub struct Ticker24hr {
     pub last_price: f64,
     pub volume: f64,
     pub quote_volume: f64,
+    /// 24h high and low. 0.0 when the venue does not report them.
+    pub high_price: f64,
+    pub low_price: f64,
 }
 
 /// A single price level in the order book (L2 depth).
