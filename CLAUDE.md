@@ -110,7 +110,7 @@ pub struct StrategyContext<'a> {
     pub realized_pnl: f64,
     pub trade_count: usize,                   // closed trades count
     pub direction: Side,                      // Long or Short (from config)
-    pub max_orders_reached: bool,             // exchange order limit hit
+    pub max_orders_reached: bool,             // maxOrderCount reached, no own entry resting here
     pub can_enter: bool,                      // runner will accept a fresh PlaceEntry now
     pub entry_orders: &'a [EntryOrder],       // this symbol's live entry orders (runner-tracked)
     pub indicators: &'a [IndicatorValue],     // readings for what this strategy declared, in declaration order

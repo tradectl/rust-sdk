@@ -179,7 +179,8 @@ pub struct StrategyContext<'a> {
     pub trade_count: usize,
     /// Configured trading direction for this strategy instance.
     pub direction: Side,
-    /// `true` when the strategy has reached its `maxOrderCount` limit.
+    /// `true` when the strategy has reached its `maxOrderCount` limit and has
+    /// no entry of its own resting on this symbol: that one may be chased.
     /// Strategies should skip entry logic when this is set.
     pub max_orders_reached: bool,
     /// L2 order book depth snapshot. `None` when depth data is not available
