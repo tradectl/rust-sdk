@@ -1,10 +1,12 @@
 pub mod abi;
 pub mod batch;
 pub mod batch_exchange;
+pub mod order_contracts;
 
 use crate::types::{TickerEvent, TradeEvent, Side, Params, ParamDef, IndicatorRequest, IndicatorValue, OrderBookDepth, VolumeProfile};
 pub use batch::{BatchStrategy, BatchConfig, BatchResult, BatchDiagnostics, BatchFactory, compute_score};
 pub use batch_exchange::BatchExchange;
+pub use order_contracts::OrderContracts;
 
 // ---------------------------------------------------------------------------
 // Order / Exit types
