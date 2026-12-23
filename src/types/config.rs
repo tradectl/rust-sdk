@@ -121,7 +121,7 @@ impl Default for RecordingConfig {
 pub struct CollectConfig {
     #[serde(default)]
     pub symbols: Vec<String>,
-    /// Depth levels: 0 (none), 5, 10 or 20. Binance futures only.
+    /// Depth levels: 0 (none), 5, 10 or 20. Binance futures and Hyperliquid only.
     #[serde(default)]
     pub depth: u32,
     /// `LINEAR`, `INVERSE` or `SPOT`. Absent: the strategies' market, or
@@ -664,7 +664,8 @@ impl TelegramConfig {
 /// Exchange API credentials.
 ///
 /// Binance/Bybit: `key` + `secret` (standard API key pair).
-/// Hyperliquid: `wallet_address` + `private_key` (on-chain wallet auth).
+/// Hyperliquid: `wallet_address` + `private_key`. The key signs every order;
+/// use an API wallet's, which can trade and cannot withdraw.
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiConfig {
@@ -674,10 +675,11 @@ pub struct ApiConfig {
     pub key: String,
     #[serde(default)]
     pub secret: String,
-    /// Hyperliquid wallet address (0x...).
+    /// The Hyperliquid account that holds the money (0x...), not the API
+    /// wallet's address. A sub-account is named here by its own address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wallet_address: Option<String>,
-    /// Hyperliquid private key for signing.
+    /// The private key of that account, or of an API wallet approved for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_key: Option<String>,
     /// OKX / Bitget passphrase (required for these exchanges).
@@ -721,7 +723,8 @@ pub struct ApiConfig {
     /// environments are not interchangeable: Bybit's demo trading carries
     /// real market data with simulated fills, while its testnet's books are
     /// empty, so a strategy rehearsed on testnet has been rehearsed against
-    /// nothing. Bybit only; other adapters ignore it.
+    /// nothing. Bybit takes all three; Hyperliquid has `"live"` and
+    /// `"testnet"`; other adapters ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<String>,
     /// Entry order budget — how fast this bot may place and chase entries on
@@ -736,7 +739,7 @@ pub struct ApiConfig {
     /// or `"max"` for the symbol's exchange maximum. Always capped at that
     /// maximum. A symbol holding a position is left alone until it is flat.
     /// Absent means the bot never chooses a leverage (the account's own
-    /// setting stands). Binance only — see [`validate_leverage`]. Read at
+    /// setting stands). Binance and Hyperliquid, see [`validate_leverage`]. Read at
     /// bootstrap, so a change is a restart like every other `api` change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leverage: Option<LeverageTarget>,
@@ -810,9 +813,9 @@ impl<'de> serde::Deserialize<'de> for LeverageTarget {
 /// the respawn, with the book left open.
 pub fn validate_leverage(config: &BotConfig) -> Result<(), String> {
     let Some(target) = config.api.leverage else { return Ok(()) };
-    if !config.api.provider.eq_ignore_ascii_case("binance") {
+    if !["binance", "hyperliquid"].iter().any(|p| config.api.provider.eq_ignore_ascii_case(p)) {
         return Err(format!(
-            "api.leverage is supported on Binance only (provider is {})",
+            "api.leverage is supported on Binance and Hyperliquid only (provider is {})",
             config.api.provider
         ));
     }
@@ -917,17 +920,31 @@ pub fn check_run_config(config: &BotConfig) -> Vec<String> {
             errors.push(format!("{prefix}.pairs is empty — at least one pair is required (or configure pairSelector)"));
         }
 
-        if config.api.provider == "Hyperliquid" && strat.market_type == "INVERSE" {
+        if config.api.provider == "Hyperliquid" && strat.market_type.eq_ignore_ascii_case("INVERSE") {
             errors.push(format!("{prefix}: Hyperliquid does not support INVERSE market type"));
         }
     }
 
-    // Opposite directions on one symbol need hedgeMode set to true: unset
-    // (auto-detect) is too risky, as on a one-way account every order that
-    // carries positionSide fails.
-    if opposite_directions_share_a_symbol(enabled().map(|(_, s)| s))
-        && config.api.hedge_mode != Some(true)
-    {
+    let opposite = opposite_directions_share_a_symbol(enabled().map(|(_, s)| s));
+    if config.api.provider == "Hyperliquid" {
+        let env = config.api.env.as_deref().unwrap_or("live");
+        if !["live", "testnet"].iter().any(|e| env.eq_ignore_ascii_case(e)) {
+            errors.push(format!("api.env '{env}' is not a Hyperliquid environment: use \"live\" or \"testnet\""));
+        }
+        // The venue nets a coin's longs and shorts into one position.
+        if config.api.hedge_mode == Some(true) {
+            errors.push("Hyperliquid has no hedge mode: remove api.hedgeMode".to_string());
+        }
+        if opposite {
+            errors.push(
+                "strategies with opposite directions (LONG+SHORT) share a symbol, and Hyperliquid \
+                 nets them into one position: run them as two bots on two sub-accounts"
+                    .to_string(),
+            );
+        }
+    } else if opposite && config.api.hedge_mode != Some(true) {
+        // Unset (auto-detect) is too risky: on a one-way account every order
+        // that carries positionSide fails.
         errors.push(
             "strategies with opposite directions (LONG+SHORT) share a symbol but \
              api.hedgeMode is not set to true — set \"hedgeMode\": true in the api config"
@@ -2614,7 +2631,8 @@ mod leverage_tests {
     fn validation_refuses_other_venues_and_max_without_keys() {
         assert!(validate_leverage(&bot("Bybit", None, &[false])).is_ok(), "absent is always fine");
         let e = validate_leverage(&bot("Bybit", Some(LeverageTarget::Fixed(10)), &[false])).unwrap_err();
-        assert!(e.contains("Binance only") && e.contains("Bybit"), "{e}");
+        assert!(e.contains("Binance and Hyperliquid only") && e.contains("Bybit"), "{e}");
+        assert!(validate_leverage(&bot("Hyperliquid", Some(LeverageTarget::Max), &[false])).is_ok());
         assert!(validate_leverage(&bot("Binance", Some(LeverageTarget::Fixed(10)), &[false])).is_ok());
         assert!(validate_leverage(&bot("binance", Some(LeverageTarget::Max), &[false, true])).is_ok());
         let e = validate_leverage(&bot("Binance", Some(LeverageTarget::Max), &[true, true])).unwrap_err();
@@ -2731,8 +2749,41 @@ mod run_config_tests {
 
     #[test]
     fn hyperliquid_refuses_inverse() {
-        let c = bot("Hyperliquid", vec![entry(serde_json::json!({ "marketType": "INVERSE" }))]);
-        assert_eq!(check_run_config(&c), ["strats[0]: Hyperliquid does not support INVERSE market type"]);
+        for m in ["INVERSE", "inverse"] {
+            let c = bot("Hyperliquid", vec![entry(serde_json::json!({ "marketType": m }))]);
+            assert_eq!(check_run_config(&c), ["strats[0]: Hyperliquid does not support INVERSE market type"]);
+        }
+    }
+
+    /// An environment read as another one trades real money on a typo.
+    #[test]
+    fn hyperliquid_takes_live_and_testnet_only() {
+        let mut c = bot("Hyperliquid", vec![entry(serde_json::json!({}))]);
+        for ok in [None, Some("live"), Some("Testnet")] {
+            c.api.env = ok.map(str::to_string);
+            assert!(check_run_config(&c).is_empty(), "{ok:?}");
+        }
+        for bad in ["demo", "tesnet"] {
+            c.api.env = Some(bad.into());
+            assert_eq!(
+                check_run_config(&c),
+                [format!("api.env '{bad}' is not a Hyperliquid environment: use \"live\" or \"testnet\"")]
+            );
+        }
+    }
+
+    #[test]
+    fn hyperliquid_has_one_position_per_coin() {
+        let mut c = bot("Hyperliquid", vec![
+            entry(serde_json::json!({ "direction": "LONG" })),
+            entry(serde_json::json!({ "direction": "SHORT" })),
+        ]);
+        let errors = check_run_config(&c);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("two sub-accounts"));
+        c.strats.pop();
+        c.api.hedge_mode = Some(true);
+        assert_eq!(check_run_config(&c), ["Hyperliquid has no hedge mode: remove api.hedgeMode"]);
     }
 
     #[test]
@@ -2754,7 +2805,7 @@ mod run_config_tests {
     fn leverage_rules_are_included() {
         let mut c = bot("Bybit", vec![entry(serde_json::json!({}))]);
         c.api.leverage = Some(LeverageTarget::Fixed(10));
-        assert_eq!(check_run_config(&c), ["api.leverage is supported on Binance only (provider is Bybit)"]);
+        assert_eq!(check_run_config(&c), ["api.leverage is supported on Binance and Hyperliquid only (provider is Bybit)"]);
     }
 
     /// The CLI strips disabled entries before it checks, so a disabled entry

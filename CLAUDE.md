@@ -442,7 +442,7 @@ Three more constructors, for errors that never pass through a response parser:
 ```rust
 pub struct BotConfig {
     pub telegram: Option<TelegramConfig>,      // bot_token, chat_id, send_interval
-    pub api: ApiConfig,                        // provider, key, secret, ws, wallet_address, private_key, passphrase, autoAdjustLeverage, hedgeMode, entryBudget, leverage (N | "max", Binance only — validate_leverage)
+    pub api: ApiConfig,                        // provider, key, secret, ws, wallet_address, private_key, passphrase, autoAdjustLeverage, hedgeMode, entryBudget, leverage (N | "max", Binance and Hyperliquid — validate_leverage)
     pub limits: Option<LimitsConfig>,          // max_loss_limit
     pub db: Option<DbConfig>,                  // path
     pub log: Option<LogConfig>,                // path, mode, level
@@ -458,7 +458,7 @@ pub struct BotConfig {
 
 **ApiConfig.provider** values: `Binance`, `Bybit`, `OKX`, `Hyperliquid`, `HTX`, `Gate`, `Bitget`.
 
-**`check_run_config(&BotConfig) -> Vec<String>`** (`types/config.rs`): the rules a config must meet to run (`VALID_PROVIDERS` = Binance/Bybit/Hyperliquid, `VALID_MARKET_TYPES` = LINEAR/INVERSE, live credentials, name/type, pairs, hedge mode, `validate_leverage`). Reads enabled entries only; no strategy at all passes (skeleton bot). The CLI run/reload and the bot's import must both call it, so a config one accepts the other never refuses.
+**`check_run_config(&BotConfig) -> Vec<String>`** (`types/config.rs`): the rules a config must meet to run (`VALID_PROVIDERS` = Binance/Bybit/Hyperliquid, `VALID_MARKET_TYPES` = LINEAR/INVERSE, live credentials, name/type, pairs, hedge mode, `validate_leverage`, and for Hyperliquid the network name, linear only, no hedge mode and one direction per coin). Reads enabled entries only; no strategy at all passes (skeleton bot). The CLI run/reload and the bot's import must both call it, so a config one accepts the other never refuses.
 ## BotState
 
 Shared state for MCP/AI access to live runner data. RwLock-based for concurrent reads.
