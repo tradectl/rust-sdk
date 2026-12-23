@@ -724,7 +724,8 @@ pub struct ApiConfig {
     /// real market data with simulated fills, while its testnet's books are
     /// empty, so a strategy rehearsed on testnet has been rehearsed against
     /// nothing. Bybit takes all three; Hyperliquid has `"live"` and
-    /// `"testnet"`; other adapters ignore it.
+    /// `"testnet"`; other adapters ignore it. A name the venue does not have
+    /// is refused at start, never read as live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<String>,
     /// Entry order budget — how fast this bot may place and chase entries on
@@ -739,7 +740,7 @@ pub struct ApiConfig {
     /// or `"max"` for the symbol's exchange maximum. Always capped at that
     /// maximum. A symbol holding a position is left alone until it is flat.
     /// Absent means the bot never chooses a leverage (the account's own
-    /// setting stands). Binance and Hyperliquid, see [`validate_leverage`]. Read at
+    /// setting stands). Binance, Bybit and Hyperliquid, see [`validate_leverage`]. Read at
     /// bootstrap, so a change is a restart like every other `api` change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leverage: Option<LeverageTarget>,
@@ -813,9 +814,9 @@ impl<'de> serde::Deserialize<'de> for LeverageTarget {
 /// the respawn, with the book left open.
 pub fn validate_leverage(config: &BotConfig) -> Result<(), String> {
     let Some(target) = config.api.leverage else { return Ok(()) };
-    if !["binance", "hyperliquid"].iter().any(|p| config.api.provider.eq_ignore_ascii_case(p)) {
+    if !["binance", "bybit", "hyperliquid"].iter().any(|v| config.api.provider.eq_ignore_ascii_case(v)) {
         return Err(format!(
-            "api.leverage is supported on Binance and Hyperliquid only (provider is {})",
+            "api.leverage is supported on Binance, Bybit and Hyperliquid only (provider is {})",
             config.api.provider
         ));
     }
@@ -840,6 +841,15 @@ pub const VALID_PROVIDERS: &[&str] = &["Binance", "Bybit", "Hyperliquid"];
 /// Market types a bot runs, in any case.
 pub const VALID_MARKET_TYPES: &[&str] = &["LINEAR", "INVERSE"];
 
+/// Names `api.env` takes on Bybit, in any case; empty is live. The adapter's
+/// `BybitEnv::parse` must take the same ones.
+pub const BYBIT_ENVS: &[&str] = &["live", "demo", "testnet", "test"];
+
+/// The refusal of an `api.env` Bybit does not have.
+pub fn unknown_bybit_env(name: &str) -> String {
+    format!("unknown api.env '{name}' — must be one of: live, demo, testnet")
+}
+
 /// The rules a config must meet to run, as reasons (empty = valid). One
 /// function so the CLI (start and every reload) and the bot's import path
 /// cannot disagree: a config the import accepts and the CLI refuses is a
@@ -858,6 +868,14 @@ pub fn check_run_config(config: &BotConfig) -> Vec<String> {
             config.api.provider,
             VALID_PROVIDERS.join(", ")
         ));
+    }
+
+    if config.api.provider == "Bybit" {
+        if let Some(name) = config.api.env.as_deref() {
+            if !name.is_empty() && !BYBIT_ENVS.iter().any(|e| e.eq_ignore_ascii_case(name)) {
+                errors.push(unknown_bybit_env(name));
+            }
+        }
     }
 
     // Credentials are needed for live entries only.
@@ -2629,9 +2647,10 @@ mod leverage_tests {
 
     #[test]
     fn validation_refuses_other_venues_and_max_without_keys() {
-        assert!(validate_leverage(&bot("Bybit", None, &[false])).is_ok(), "absent is always fine");
-        let e = validate_leverage(&bot("Bybit", Some(LeverageTarget::Fixed(10)), &[false])).unwrap_err();
-        assert!(e.contains("Binance and Hyperliquid only") && e.contains("Bybit"), "{e}");
+        assert!(validate_leverage(&bot("OKX", None, &[false])).is_ok(), "absent is always fine");
+        let e = validate_leverage(&bot("OKX", Some(LeverageTarget::Fixed(10)), &[false])).unwrap_err();
+        assert!(e.contains("Binance, Bybit and Hyperliquid only") && e.contains("OKX"), "{e}");
+        assert!(validate_leverage(&bot("Bybit", Some(LeverageTarget::Max), &[false])).is_ok());
         assert!(validate_leverage(&bot("Hyperliquid", Some(LeverageTarget::Max), &[false])).is_ok());
         assert!(validate_leverage(&bot("Binance", Some(LeverageTarget::Fixed(10)), &[false])).is_ok());
         assert!(validate_leverage(&bot("binance", Some(LeverageTarget::Max), &[false, true])).is_ok());
@@ -2685,6 +2704,23 @@ mod run_config_tests {
             errors,
             ["unknown provider 'OKX' — must be one of: Binance, Bybit, Hyperliquid"]
         );
+    }
+
+    #[test]
+    fn a_misspelled_bybit_env_is_refused() {
+        let with = |provider: &str, env: Option<&str>| {
+            let mut c = bot(provider, vec![entry(serde_json::json!({}))]);
+            c.api.env = env.map(str::to_string);
+            check_run_config(&c)
+        };
+        assert_eq!(
+            with("Bybit", Some("dmeo")),
+            ["unknown api.env 'dmeo' — must be one of: live, demo, testnet"]
+        );
+        for ok in [None, Some(""), Some("live"), Some("demo"), Some("Demo"), Some("TESTNET"), Some("test")] {
+            assert!(with("Bybit", ok).is_empty(), "{ok:?}");
+        }
+        assert!(with("Binance", Some("dmeo")).is_empty(), "other venues ignore it");
     }
 
     #[test]
@@ -2803,9 +2839,10 @@ mod run_config_tests {
 
     #[test]
     fn leverage_rules_are_included() {
-        let mut c = bot("Bybit", vec![entry(serde_json::json!({}))]);
+        let mut c = bot("OKX", vec![entry(serde_json::json!({}))]);
         c.api.leverage = Some(LeverageTarget::Fixed(10));
-        assert_eq!(check_run_config(&c), ["api.leverage is supported on Binance and Hyperliquid only (provider is Bybit)"]);
+        let e = check_run_config(&c);
+        assert!(e.iter().any(|e| e == "api.leverage is supported on Binance, Bybit and Hyperliquid only (provider is OKX)"), "{e:?}");
     }
 
     /// The CLI strips disabled entries before it checks, so a disabled entry
