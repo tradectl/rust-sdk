@@ -34,6 +34,14 @@ pub const FREE_SYMBOLS: [&str; 10] = [
     "BTCUSDT", "ETHUSDT", "XRPUSDT", "SOLUSDT", "BNBUSDT",
 ];
 
+/// `symbol` is on a Free `list`, which names pairs as Binance does. The same
+/// perpetuals count under the other venues' names: `BTCUSD` on Bybit is
+/// `BTCUSD_PERP`, `BTC` on Hyperliquid is `BTCUSDT`.
+pub fn on_free_list<S: AsRef<str>>(list: &[S], symbol: &str) -> bool {
+    let listed = |s: &str| list.iter().any(|l| l.as_ref() == s);
+    listed(symbol) || (symbol.ends_with("USD") && listed(&format!("{symbol}_PERP"))) || listed(&format!("{symbol}USDT"))
+}
+
 /// The Free order cap in USD when the server sent none.
 pub const FREE_MAX_ORDER_USD: f64 = 20.0;
 
@@ -95,7 +103,7 @@ impl LicenseState {
 
     /// A live entry on `symbol` may be placed.
     pub fn allows_symbol(&self, symbol: &str) -> bool {
-        self.slot || self.free_symbols.iter().any(|s| s == symbol)
+        self.slot || on_free_list(&self.free_symbols, symbol)
     }
 }
 
@@ -142,6 +150,17 @@ mod tests {
         assert!(!s.allows_symbol("ADAUSD_PERP"));
         assert!(!s.allows_symbol("XRPUSD_260925"));
         assert_eq!(s.free_max_order_usd, 20.0);
+    }
+
+    #[test]
+    fn the_free_coins_are_free_under_every_venues_name() {
+        for s in ["BTCUSD", "SOLUSD", "BTC", "XRP"] {
+            assert!(on_free_list(&FREE_SYMBOLS, s), "{s}");
+        }
+        for s in ["ADAUSD", "ADA", "BTCPERP", "BTCUSD_260925", "BTCUSDT-26DEC25", "USDT", "USD", "kPEPE", ""] {
+            assert!(!on_free_list(&FREE_SYMBOLS, s), "{s}");
+        }
+        assert!(!on_free_list(&["ETHUSDT"], "BTC"), "the list given, not the built-in one");
     }
 
     #[test]
