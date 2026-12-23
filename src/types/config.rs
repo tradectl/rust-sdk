@@ -151,8 +151,13 @@ impl CollectConfig {
     }
 
     /// The symbols to collect, upper-cased, empty and repeated ones dropped.
+    /// Hyperliquid's lots of a thousand keep their small `k` (`kPEPE`).
     pub fn active_symbols(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.symbols.iter().map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()).collect();
+        let upper = |s: &str| match s.strip_prefix('k') {
+            Some(rest) if rest.len() > 1 && rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) => s.to_string(),
+            _ => s.to_uppercase(),
+        };
+        let mut v: Vec<String> = self.symbols.iter().map(|s| upper(s.trim())).filter(|s| !s.is_empty()).collect();
         v.sort();
         v.dedup();
         v
@@ -2651,9 +2656,11 @@ mod leverage_tests {
             "strats": [], "collect": { "symbols": ["ethusdt", "BTCUSDT", " ", "BTCUSDT"] }
         }))
         .unwrap();
-        let k = c.collect.unwrap();
+        let mut k = c.collect.unwrap();
         assert_eq!((k.depth, k.market_type.as_deref()), (0, None));
         assert_eq!(k.active_symbols(), vec!["BTCUSDT".to_string(), "ETHUSDT".to_string()]);
+        k.symbols = ["kPEPE", "kava", "btc"].map(String::from).to_vec();
+        assert_eq!(k.active_symbols(), ["BTC", "KAVA", "kPEPE"]);
 
         let c: BotConfig = serde_json::from_value(serde_json::json!({
             "strats": [], "collect": { "symbols": ["BTCUSD_PERP"], "depth": 5, "marketType": "INVERSE" }
