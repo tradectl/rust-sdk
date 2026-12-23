@@ -329,6 +329,14 @@ impl BatchExchange {
         self.entry_qty(entry_price)
     }
 
+    /// Size every entry of every trial at `contracts` (`orderContracts`).
+    /// Inverse only. The host calls it after the strategy set its sizes.
+    pub fn size_in_contracts(&mut self, contracts: f64) {
+        self.order_size.fill(f64::NAN);
+        self.leverage = 1.0;
+        self.margin_per_pos = contracts * self.contract_size;
+    }
+
     /// Quantity when the strategy gives no order size: the trial's whole
     /// margin slot times leverage.
     #[inline(always)]
@@ -476,7 +484,12 @@ impl BatchExchange {
             }
         };
 
-        let ret = if entry > 0.0 { dir * (exit_price - entry) / entry } else { 0.0 };
+        // Return on the entry value after fees, for Sharpe and Sortino.
+        let value = match self.market_type {
+            MarketType::Inverse => self.contract_size * qty,
+            _ => qty * entry,
+        };
+        let ret = if value > 0.0 { net_pnl / value } else { 0.0 };
 
         self.balance[trial] += net_pnl;
         self.pos_active[slot] = 0;

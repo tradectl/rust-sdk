@@ -151,8 +151,13 @@ impl CollectConfig {
     }
 
     /// The symbols to collect, upper-cased, empty and repeated ones dropped.
+    /// Hyperliquid's lots of a thousand keep their small `k` (`kPEPE`).
     pub fn active_symbols(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.symbols.iter().map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()).collect();
+        let upper = |s: &str| match s.strip_prefix('k') {
+            Some(rest) if rest.len() > 1 && rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) => s.to_string(),
+            _ => s.to_uppercase(),
+        };
+        let mut v: Vec<String> = self.symbols.iter().map(|s| upper(s.trim())).filter(|s| !s.is_empty()).collect();
         v.sort();
         v.dedup();
         v
@@ -1247,6 +1252,9 @@ pub struct ShadowConstraint {
 }
 
 impl ShadowConfig {
+    /// More than this many combinations of the ranges are refused.
+    pub const MAX_RANGE_VARIANTS: usize = 10_000;
+
     /// Expand inline parameter ranges into explicit variants via cartesian product.
     ///
     /// Range params are objects with `min`, `max`, `step` keys:
@@ -1270,7 +1278,7 @@ impl ShadowConfig {
                         let mut values = Vec::new();
                         let mut v = min;
                         // epsilon tolerance for float rounding at boundary
-                        while v <= max + step * 0.01 {
+                        while v <= max + step * 0.01 && values.len() <= Self::MAX_RANGE_VARIANTS {
                             values.push((v * 1e8).round() / 1e8);
                             v += step;
                         }
@@ -1281,6 +1289,12 @@ impl ShadowConfig {
         }
 
         if range_params.is_empty() {
+            return;
+        }
+        // A step too fine would take all the memory before anything trades.
+        let count = range_params.iter().fold(1usize, |n, (_, v)| n.saturating_mul(v.len()));
+        if count > Self::MAX_RANGE_VARIANTS {
+            log::error!("[shadow] the ranges make {count} variants, more than {}: none is run. Use larger steps", Self::MAX_RANGE_VARIANTS);
             return;
         }
 
@@ -1729,6 +1743,18 @@ mod tests {
         let last = &sc.variants[8];
         assert_eq!(last.params.get("entryDistance").unwrap().as_f64().unwrap(), 0.24);
         assert_eq!(last.params.get("takeProfit").unwrap().as_f64().unwrap(), 0.12);
+    }
+
+    #[test]
+    fn shadow_ranges_of_millions_of_steps_make_no_variant() {
+        for step in ["0.00001", "1e-300"] {
+            let mut sc: ShadowConfig = serde_json::from_str(&format!(
+                r#"{{"enabled": true, "takeProfit": {{"min": 0.1, "max": 5, "step": {step}}}, "stopLoss": {{"min": 0.1, "max": 5, "step": {step}}}}}"#
+            ))
+            .unwrap();
+            sc.expand_ranges();
+            assert!(sc.variants.is_empty());
+        }
     }
 
     #[test]
@@ -2630,9 +2656,11 @@ mod leverage_tests {
             "strats": [], "collect": { "symbols": ["ethusdt", "BTCUSDT", " ", "BTCUSDT"] }
         }))
         .unwrap();
-        let k = c.collect.unwrap();
+        let mut k = c.collect.unwrap();
         assert_eq!((k.depth, k.market_type.as_deref()), (0, None));
         assert_eq!(k.active_symbols(), vec!["BTCUSDT".to_string(), "ETHUSDT".to_string()]);
+        k.symbols = ["kPEPE", "kava", "btc"].map(String::from).to_vec();
+        assert_eq!(k.active_symbols(), ["BTC", "KAVA", "kPEPE"]);
 
         let c: BotConfig = serde_json::from_value(serde_json::json!({
             "strats": [], "collect": { "symbols": ["BTCUSD_PERP"], "depth": 5, "marketType": "INVERSE" }
