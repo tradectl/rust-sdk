@@ -28,6 +28,39 @@ pub struct EntryMetadata {
     /// *every* chase: quantity there is contracts, `size * price /
     /// contract_size`. `0.0` means "not known", never a real size.
     pub entry_qty: f64,
+    /// The price before the last chase edit and the exits that went with it.
+    /// A venue that answers an edit before it applies it (Bybit) can still
+    /// fill the order at that price.
+    pub previous: Option<(f64, Vec<ExitOrder>)>,
+}
+
+impl EntryMetadata {
+    /// The venue took a chase edit to `price`.
+    pub fn moved(&mut self, price: f64, exits: Vec<ExitOrder>) {
+        let was = std::mem::replace(&mut self.pending_exits, exits);
+        if !same_price(price, self.entry_price) {
+            self.previous = Some((self.entry_price, was));
+        }
+        self.entry_price = price;
+    }
+
+    /// The exits for a fill of the order while it stood at `order_price`: the
+    /// ones from before the last edit when it filled at that price.
+    pub fn take_exits(&mut self, order_price: f64) -> Vec<ExitOrder> {
+        let now = std::mem::take(&mut self.pending_exits);
+        match self.previous.take() {
+            Some((price, exits))
+                if same_price(order_price, price) && !same_price(order_price, self.entry_price) =>
+            {
+                exits
+            }
+            _ => now,
+        }
+    }
+}
+
+fn same_price(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * a.abs().max(b.abs())
 }
 
 /// In-memory order state manager. Tracks orders across all trading pairs.
@@ -385,6 +418,7 @@ mod tests {
             cum_filled_qty: 0.0,
             entry_price: 50000.0,
             entry_qty: 0.1,
+            previous: None,
         };
         tracker.track_entry(order, meta);
 
@@ -392,6 +426,28 @@ mod tests {
         let got = tracker.get_entry_metadata("CLIENT-1").expect("metadata present");
         assert_eq!(got.slot.as_deref(), Some("_"));
         assert_eq!(got.entry_price, 50000.0);
+    }
+
+    /// MUTATION: always take `pending_exits`: RED.
+    #[test]
+    fn a_fill_at_the_price_before_the_edit_takes_the_exits_of_that_price() {
+        let exits = |id: &str| vec![ExitOrder { id: id.into(), price: 1.0, size: 1.0, kind: crate::strategy::ExitType::Limit, delay_ms: 0 }];
+        let id = |e: Vec<ExitOrder>| e.first().map(|e| e.id.clone());
+        let chased = || {
+            let mut m = EntryMetadata { entry_price: 100.0, pending_exits: exits("at100"), ..Default::default() };
+            m.moved(101.0, exits("at101"));
+            m
+        };
+        assert_eq!(id(chased().take_exits(100.0)).as_deref(), Some("at100"));
+        assert_eq!(id(chased().take_exits(101.0)).as_deref(), Some("at101"));
+        assert_eq!(id(chased().take_exits(0.0)).as_deref(), Some("at101"), "no order price: the last edit");
+
+        let mut m = chased();
+        m.moved(101.0, exits("resized"));
+        assert_eq!(m.previous.as_ref().map(|p| p.0), Some(100.0), "a new size at one price is no move");
+        m.moved(102.0, exits("at102"));
+        assert_eq!(id(m.take_exits(101.0)).as_deref(), Some("resized"));
+        assert!(m.take_exits(101.0).is_empty(), "taken once");
     }
 
     #[test]
