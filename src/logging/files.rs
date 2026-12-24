@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 const PLAIN_CHUNK: u64 = 4 << 20;
 /// Bytes of a `.gz` per chunk.
 const GZ_CHUNK: u64 = 512 << 10;
+/// A chunk is halved at most this many times (16 KB of a `.gz`).
+pub const MAX_SHRINK: u32 = 5;
 
 /// Response header of `/v1/logs/file`: the offset of the next chunk.
 pub const NEXT_HEADER: &str = "x-log-next";
@@ -71,9 +73,10 @@ pub fn list_log_files(dir: &Path) -> io::Result<Vec<LogFile>> {
     Ok(files)
 }
 
-/// One chunk of `name` from `offset`; past the end `data` is empty. A name
-/// that is no log file of `dir` is `NotFound`.
-pub fn read_log_chunk(dir: &Path, name: &str, offset: u64) -> io::Result<LogChunk> {
+/// One chunk of `name` from `offset`, its size halved `shrink` times for a
+/// slow link; past the end `data` is empty. A name that is no log file of
+/// `dir` is `NotFound`.
+pub fn read_log_chunk(dir: &Path, name: &str, offset: u64, shrink: u32) -> io::Result<LogChunk> {
     let path = dir.join(name);
     if !valid_log_name(name) || !std::fs::symlink_metadata(&path)?.is_file() {
         return Err(io::ErrorKind::NotFound.into());
@@ -82,7 +85,7 @@ pub fn read_log_chunk(dir: &Path, name: &str, offset: u64) -> io::Result<LogChun
     f.seek(SeekFrom::Start(offset))?;
     let gz = name.ends_with(".gz");
     let mut raw = Vec::new();
-    f.take(if gz { GZ_CHUNK } else { PLAIN_CHUNK }).read_to_end(&mut raw)?;
+    f.take((if gz { GZ_CHUNK } else { PLAIN_CHUNK }) >> shrink.min(MAX_SHRINK)).read_to_end(&mut raw)?;
     let next = offset + raw.len() as u64;
     if gz || raw.is_empty() {
         return Ok(LogChunk { data: raw, next });
@@ -102,10 +105,10 @@ mod tests {
         TempDir::new(label).unwrap()
     }
 
-    fn read_all(dir: &Path, name: &str) -> (Vec<u8>, usize) {
+    fn read_all(dir: &Path, name: &str, shrink: u32) -> (Vec<u8>, usize) {
         let (mut out, mut at, mut chunks) = (Vec::new(), 0, 0);
         loop {
-            let c = read_log_chunk(dir, name, at).unwrap();
+            let c = read_log_chunk(dir, name, at, shrink).unwrap();
             if c.data.is_empty() {
                 return (out, chunks);
             }
@@ -146,10 +149,12 @@ mod tests {
         let text: Vec<u8> = (0..900_000).flat_map(|i| format!("line {i}\n").into_bytes()).collect();
         assert!(text.len() as u64 > 2 * PLAIN_CHUNK);
         std::fs::write(d.path().join("bot.2026-12-24.log"), &text).unwrap();
-        let (gz, chunks) = read_all(d.path(), "bot.2026-12-24.log");
+        let (gz, chunks) = read_all(d.path(), "bot.2026-12-24.log", 0);
         assert_eq!(chunks, 3);
         assert!(gz.len() < text.len() / 3);
         assert_eq!(unzip(&gz), text);
+        let (gz, chunks) = read_all(d.path(), "bot.2026-12-24.log", 1);
+        assert_eq!((chunks, unzip(&gz) == text), (6, true), "half the size for a slow link");
     }
 
     #[test]
@@ -157,7 +162,7 @@ mod tests {
         let d = dir("log-gz");
         let bytes: Vec<u8> = (0..GZ_CHUNK as usize + 7).map(|i| (i * 31 % 251) as u8).collect();
         std::fs::write(d.path().join("bot.2026-12-23.log.gz"), &bytes).unwrap();
-        assert_eq!(read_all(d.path(), "bot.2026-12-23.log.gz"), (bytes, 2));
+        assert_eq!(read_all(d.path(), "bot.2026-12-23.log.gz", 0), (bytes, 2));
     }
 
     #[test]
@@ -169,13 +174,13 @@ mod tests {
         std::fs::write(logs.join("config.json"), "x").unwrap();
         let abs = d.path().join("other.log");
         for name in ["../other.log", abs.to_str().unwrap(), "config.json", "..", "", "no.log", "c:other.log"] {
-            assert_eq!(read_log_chunk(&logs, name, 0).unwrap_err().kind(), io::ErrorKind::NotFound, "{name}");
+            assert_eq!(read_log_chunk(&logs, name, 0, 0).unwrap_err().kind(), io::ErrorKind::NotFound, "{name}");
         }
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&abs, logs.join("link.log")).unwrap();
             assert!(list_log_files(&logs).unwrap().is_empty());
-            assert_eq!(read_log_chunk(&logs, "link.log", 0).unwrap_err().kind(), io::ErrorKind::NotFound);
+            assert_eq!(read_log_chunk(&logs, "link.log", 0, 0).unwrap_err().kind(), io::ErrorKind::NotFound);
         }
     }
 }
