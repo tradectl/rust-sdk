@@ -855,6 +855,47 @@ pub fn unknown_bybit_env(name: &str) -> String {
     format!("unknown api.env '{name}' — must be one of: live, demo, testnet")
 }
 
+/// What is wrong with the strategies' `ml` blocks (ML order sizer).
+///
+/// Not part of [`check_run_config`]: a bad block must never stop the bot or
+/// its other strategies. At run time the sizer refuses it for that one
+/// strategy and leaves its orders at ×1 ([`crate::types::ml`]). Saves from the
+/// Lab and the AI are refused with these words, and `tradectl config
+/// validate` shows them. A switched-off block is only checked for parsing.
+pub fn ml_problems(config: &BotConfig) -> Vec<String> {
+    ml_problem_list(config).into_iter().map(|(i, _, p)| format!("strats[{i}].{p}")).collect()
+}
+
+/// The `ml` problems `new` has and `old` did not. A strategy is matched by its
+/// id (its name when it has none), not by its index: removing an entry before
+/// a strategy whose block was already bad must not read as a new problem.
+pub fn ml_problems_added(old: &BotConfig, new: &BotConfig) -> Vec<String> {
+    let had: std::collections::HashSet<(String, String)> =
+        ml_problem_list(old).into_iter().map(|(_, k, p)| (k, p)).collect();
+    ml_problem_list(new)
+        .into_iter()
+        .filter(|(_, k, p)| !had.contains(&(k.clone(), p.clone())))
+        .map(|(i, _, p)| format!("strats[{i}].{p}"))
+        .collect()
+}
+
+/// (index, strategy key, problem) for every enabled strategy's block.
+fn ml_problem_list(config: &BotConfig) -> Vec<(usize, String, String)> {
+    let mut out = Vec::new();
+    for (i, strat) in config.strats.iter().enumerate().filter(|(_, s)| !s.disable) {
+        let key = match strat.id.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => format!("id:{id}"),
+            None => format!("name:{}", strat.name),
+        };
+        match strat.ml() {
+            Ok(Some(ml)) if ml.enabled => out.extend(ml.problems_here().into_iter().map(|p| (i, key.clone(), p))),
+            Ok(_) => {}
+            Err(e) => out.push((i, key, e.to_string())),
+        }
+    }
+    out
+}
+
 /// The rules a config must meet to run, as reasons (empty = valid). One
 /// function so the CLI (start and every reload) and the bot's import path
 /// cannot disagree: a config the import accepts and the CLI refuses is a
@@ -1172,6 +1213,13 @@ pub struct StratEntry {
     /// Strategy-specific parameters (variable per strategy type).
     #[serde(flatten)]
     pub params: HashMap<String, serde_json::Value>,
+}
+
+impl StratEntry {
+    /// The entry's `ml` block (order-size multiplier), if any. See [`crate::types::ml`].
+    pub fn ml(&self) -> Result<Option<crate::types::ml::MlConfig>, String> {
+        crate::types::ml::ml_from_params(&self.params)
+    }
 }
 
 /// Shadow parameter optimization configuration.
@@ -2384,6 +2432,27 @@ mod resource_config_tests {
     fn resources_empty_block_is_the_default() {
         let cfg: ResourceConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(cfg.resolve(), (DEFAULT_RESOURCE_LEVEL, Vec::new()));
+    }
+
+    /// A bad block the running doc already has is not "added" when an entry
+    /// before it goes and its index moves; a new problem still is.
+    #[test]
+    fn ml_problems_added_match_by_strategy_id_not_index() {
+        use super::{ml_problems, ml_problems_added, BotConfig};
+        let doc = |strats: &str| -> BotConfig { serde_json::from_str(&format!(r#"{{"strats":[{strats}]}}"#)).unwrap() };
+        let a = r#"{"id":"a","name":"A","type":"shot","marketType":"LINEAR"}"#;
+        let bad = r#"{"id":"b","name":"B","type":"shot","marketType":"LINEAR","ml":{"enabled":true,"model":"m.txt","sizeHigh":5}}"#;
+        let old = doc(&format!("{a},{bad}"));
+        assert_eq!(ml_problems(&old).len(), 1);
+        assert!(ml_problems(&old)[0].starts_with("strats[1].ml."), "{:?}", ml_problems(&old));
+        assert!(ml_problems_added(&old, &doc(bad)).is_empty(), "removing A must not add B's old problem");
+        let worse = r#"{"id":"b","name":"B","type":"shot","marketType":"LINEAR","ml":{"enabled":true,"model":"","sizeHigh":5}}"#;
+        let added = ml_problems_added(&old, &doc(worse));
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert!(added[0].starts_with("strats[0].ml.model"), "{added:?}");
+        // Another strategy with the same bad block is new.
+        let twin = r#"{"id":"c","name":"B","type":"shot","marketType":"LINEAR","ml":{"enabled":true,"model":"m.txt","sizeHigh":5}}"#;
+        assert_eq!(ml_problems_added(&old, &doc(&format!("{a},{bad},{twin}"))).len(), 1);
     }
 
     #[test]
