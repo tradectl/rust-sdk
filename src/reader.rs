@@ -115,6 +115,78 @@ pub struct TradeRow {
     /// one. Empty for a one-fill trade and on an older bot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fills: Vec<TradeFill>,
+    /// The ML sizer's record of this entry, when its strategy has an `ml`
+    /// block. `None` on an older bot or without ML.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ml: Option<TradeMl>,
+}
+
+/// What the ML sizer decided for one entry fill.
+///
+/// Every field has a default, so a later bot that drops or adds one never
+/// breaks the decode of a whole `/v1/trades` page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TradeMl {
+    /// `"shadow"` (orders were not changed) or `"on"` (the order was sized).
+    #[serde(default)]
+    pub mode: String,
+    /// Model id (first 12 hex digits of the file's SHA-256).
+    #[serde(default)]
+    pub model: String,
+    /// Rank-sum score at the fill (0..number of targets); `None` when unscored.
+    #[serde(default)]
+    pub score: Option<f64>,
+    /// The size booked for this fill; 1 when unscored. On mode: the model's
+    /// size for the score at the fill (the order was sized earlier and may
+    /// carry more or less, see `model_mult` and `applied`). Shadow: the size
+    /// on mode would have sent, after `maxOrderUsd`, the Free cap and the
+    /// venue's minimum, so `pnl_with_ml` uses it.
+    #[serde(default = "one")]
+    pub mult: f64,
+    /// The model's own size for this trade (e.g. 0.5, 1 or 1.5), before any
+    /// cap or raise hold. On mode: the size the model gave the order when it
+    /// was sized (the coin's cell at the send or the last chase; 1 while the
+    /// cell was stale, unscored or waiting for the bot's own scores), or the
+    /// size for the score at the fill when the model did not size the order
+    /// (an adopted entry). Shadow: the size for the score at the fill (1 when
+    /// unscored). `None` from a bot before it was recorded: read it with
+    /// [`TradeMl::model_size`], which falls back to `mult`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_mult: Option<f64>,
+    /// The multiplier the order actually carried: always 1 in shadow mode.
+    #[serde(default = "one")]
+    pub applied: f64,
+    /// Why there is no score (`warmup`, `late`, `no_prints`, …); empty when scored.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+impl TradeMl {
+    pub fn is_on(&self) -> bool {
+        self.mode == "on"
+    }
+
+    /// The model's own size ([`TradeMl::model_mult`]), or `mult` for a record
+    /// that has none.
+    pub fn model_size(&self) -> f64 {
+        self.model_mult.unwrap_or(self.mult)
+    }
+
+    /// The trade's P&L with the model's size: in on mode the real P&L (the order carried it), in
+    /// shadow mode the real P&L times the booked size (`mult`: what on mode would have sent).
+    pub fn pnl_with_ml(&self, pnl: f64) -> f64 {
+        if self.is_on() { pnl } else { pnl * self.mult }
+    }
+
+    /// The trade's P&L without the model: in on mode the real P&L divided by the multiplier the
+    /// order carried, in shadow mode the real P&L.
+    pub fn pnl_without_ml(&self, pnl: f64) -> f64 {
+        if self.is_on() && self.applied > 0.0 { pnl / self.applied } else { pnl }
+    }
 }
 
 /// One exit fill of a [`TradeRow`].
@@ -369,9 +441,105 @@ pub trait StatsReader: Send + Sync {
     ) -> Result<StatsResponse, TradeReaderError>;
 }
 
+/// The ML sizer's results over the trades a [`TradeFilter`] selects. The body of
+/// `GET /v1/ml/summary`. Only trades with an ML record count in the P&L figures.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MlSummary {
+    /// Trades the filter selects.
+    pub trades: usize,
+    /// Of them, trades the ML sizer recorded (its strategy had an enabled `ml` block).
+    pub recorded: usize,
+    /// Of those, trades with a score (the rest were warming up or had no data).
+    pub scored: usize,
+    /// Recorded trades in shadow mode and in on mode.
+    pub shadow: usize,
+    pub on: usize,
+    /// Real P&L of the recorded trades.
+    pub pnl_real: f64,
+    /// Their P&L without the model (on mode: real ÷ multiplier).
+    pub pnl_without: f64,
+    /// Their P&L with the model's sizes (shadow mode: real × the booked size).
+    pub pnl_with: f64,
+    /// By the model's own size (`TradeMl::model_size`), smallest first: on
+    /// mode the size the model gave the order at its sizing, shadow the size
+    /// for the score at the fill. A bucket is the trades the model put in one
+    /// group, and its P&L is the sum of their own with and without figures
+    /// (what a cap, a raise hold or the venue let an order carry included).
+    /// Shadow trades with no score are left out (they are in `unscored`).
+    pub buckets: Vec<MlBucket>,
+    /// By UTC day of the close, oldest first.
+    pub daily: Vec<MlDay>,
+    /// By strategy (its id: names are not unique).
+    pub by_strategy: Vec<MlStrategySum>,
+    /// Why trades have no score, with counts (`warmup`, `late`, …).
+    pub unscored: Vec<MlReason>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MlBucket {
+    /// The model's own size ([`TradeMl::model_size`]): on mode at the order's
+    /// sizing, shadow at the fill.
+    pub mult: f64,
+    pub trades: usize,
+    pub wins: usize,
+    /// P&L without the model, so buckets compare like with like.
+    pub pnl_without: f64,
+    pub pnl_with: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MlDay {
+    /// `YYYY-MM-DD` (UTC).
+    pub date: String,
+    pub trades: usize,
+    pub pnl_without: f64,
+    pub pnl_with: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MlStrategySum {
+    /// The strategy's id (the group), and its name for display.
+    pub strategy_id: String,
+    pub strategy: String,
+    pub trades: usize,
+    pub pnl_without: f64,
+    pub pnl_with: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MlReason {
+    pub note: String,
+    pub trades: usize,
+}
+
+/// Read access to the ML sizer's records. Implemented in `tradectl-trade-db`.
+pub trait MlReader: Send + Sync {
+    fn ml_summary(&self, filter: &TradeFilter) -> Result<MlSummary, TradeReaderError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ml_pnl_with_and_without_the_model() {
+        let shadow = TradeMl { mode: "shadow".into(), model: "m".into(), score: Some(1.2), mult: 1.5, model_mult: None, applied: 1.0, note: String::new() };
+        assert_eq!(shadow.pnl_with_ml(2.0), 3.0);
+        assert_eq!(shadow.pnl_without_ml(2.0), 2.0);
+        let on = TradeMl { mode: "on".into(), applied: 0.5, mult: 0.5, ..shadow.clone() };
+        assert_eq!(on.pnl_with_ml(2.0), 2.0);
+        assert_eq!(on.pnl_without_ml(2.0), 4.0);
+        // The model's own size: its field, else `mult` (a bot before it).
+        assert_eq!(shadow.model_size(), 1.5);
+        assert_eq!(TradeMl { model_mult: Some(1.5), mult: 1.0, ..shadow }.model_size(), 1.5);
+        let old: TradeMl = serde_json::from_str(r#"{"mode":"shadow","mult":0.5}"#).unwrap();
+        assert_eq!((old.model_mult, old.model_size()), (None, 0.5));
+    }
 
     #[test]
     fn close_reason_from_raw_matches_live_semantics() {
@@ -419,6 +587,7 @@ mod tests {
                 exchange: "binance".into(),
                 config_version: "cfg-test".into(),
                 open: true,
+                ml: None,
                 fills: vec![TradeFill {
                     id: 6,
                     exit_price: 101.0,

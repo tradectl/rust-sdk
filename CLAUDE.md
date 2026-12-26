@@ -450,7 +450,7 @@ pub struct BotConfig {
     pub log: Option<LogConfig>,                // path, mode, level
     pub monitor: Option<MonitorConfig>,        // host (0.0.0.0), port (9100)
     pub paper: Option<PaperSettings>,          // latency_ms, jitter_ms
-    pub strats: Vec<StratEntry>,               // name, type, marketType, isEmulator, pairs, params, direction, shadow, promotion, trigger, pairSelector
+    pub strats: Vec<StratEntry>,               // name, type, marketType, isEmulator, pairs, params, direction, shadow, promotion, trigger, pairSelector, ml (in params: types/ml.rs MlConfig, StratEntry::ml())
     // NOTE: autoAdjustLeverage lives on ApiConfig (api.autoAdjustLeverage), NOT here.
     pub mcp: Option<McpConfig>,                // enabled, host (127.0.0.1), port (9101)
     pub ai: Option<AiConfig>,                  // provider (anthropic/openai/ollama), model, api_key_env, telegram_agent
