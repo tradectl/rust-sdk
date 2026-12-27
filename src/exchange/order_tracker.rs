@@ -40,10 +40,6 @@ pub struct EntryMetadata {
     /// at the send or the chase, before a raise hold and `maxOrderUsd`), set
     /// with `ml_applied`. `None`: the model did not size it.
     pub ml_model: Option<f64>,
-    /// The order's worth in USD before the Free cap shrank it, set when a
-    /// place or a chase edit the cap shrank is acked (`None`: not shrunk).
-    /// The ML sizer's shadow mode needs it to book what on mode would send.
-    pub pre_cap_usd: Option<f64>,
 }
 
 /// An entry as it stood before its last chase edit ([`EntryMetadata::previous`]).
@@ -53,12 +49,11 @@ pub struct BeforeEdit {
     pub exits: Vec<ExitOrder>,
     pub ml_applied: Option<f64>,
     pub ml_model: Option<f64>,
-    pub pre_cap_usd: Option<f64>,
 }
 
 impl EntryMetadata {
-    /// The venue took a chase edit to `price` (its new ML sizes and worth
-    /// before the cap are set after this).
+    /// The venue took a chase edit to `price` (its new ML sizes are set after
+    /// this).
     pub fn moved(&mut self, price: f64, exits: Vec<ExitOrder>) {
         let was = std::mem::replace(&mut self.pending_exits, exits);
         if !same_price(price, self.entry_price) {
@@ -67,7 +62,6 @@ impl EntryMetadata {
                 exits: was,
                 ml_applied: self.ml_applied,
                 ml_model: self.ml_model,
-                pre_cap_usd: self.pre_cap_usd,
             });
         }
         self.entry_price = price;
@@ -89,12 +83,6 @@ impl EntryMetadata {
     /// `order_price` filled, as [`Self::ml_applied_at`].
     pub fn ml_model_at(&self, order_price: f64) -> Option<f64> {
         self.before_edit(order_price).map_or(self.ml_model, |b| b.ml_model)
-    }
-
-    /// The worth before the Free cap of the order a fill at `order_price`
-    /// filled, as [`Self::ml_applied_at`].
-    pub fn pre_cap_at(&self, order_price: f64) -> Option<f64> {
-        self.before_edit(order_price).map_or(self.pre_cap_usd, |b| b.pre_cap_usd)
     }
 
     fn filled_before_edit(&self, order_price: f64, previous: f64) -> bool {
@@ -474,7 +462,6 @@ mod tests {
             previous: None,
             ml_applied: None,
             ml_model: None,
-            pre_cap_usd: None,
         };
         tracker.track_entry(order, meta);
 
@@ -506,28 +493,26 @@ mod tests {
         assert!(m.take_exits(101.0).is_empty(), "taken once");
     }
 
-    /// A fill at the price before the edit carried the ML sizes and the worth
-    /// before the cap of then.
-    /// MUTATION: always read `ml_applied`, `ml_model` or `pre_cap_usd`: RED.
+    /// A fill at the price before the edit carried the ML sizes of then.
+    /// MUTATION: always read `ml_applied` or `ml_model`: RED.
     #[test]
     fn a_fill_at_the_price_before_the_edit_carries_the_ml_size_of_then() {
         let mut m = EntryMetadata {
             entry_price: 100.0,
             ml_applied: Some(1.5),
             ml_model: Some(1.5),
-            pre_cap_usd: Some(30.0),
             ..Default::default()
         };
         m.moved(101.0, Vec::new());
-        (m.ml_applied, m.ml_model, m.pre_cap_usd) = (Some(0.5), Some(0.5), None);
-        let at = |m: &EntryMetadata, p: f64| (m.ml_applied_at(p), m.ml_model_at(p), m.pre_cap_at(p));
-        assert_eq!(at(&m, 100.0), (Some(1.5), Some(1.5), Some(30.0)));
-        assert_eq!(at(&m, 101.0), (Some(0.5), Some(0.5), None));
-        assert_eq!(at(&m, 0.0), (Some(0.5), Some(0.5), None), "no order price: the last edit");
+        (m.ml_applied, m.ml_model) = (Some(0.5), Some(0.5));
+        let at = |m: &EntryMetadata, p: f64| (m.ml_applied_at(p), m.ml_model_at(p));
+        assert_eq!(at(&m, 100.0), (Some(1.5), Some(1.5)));
+        assert_eq!(at(&m, 101.0), (Some(0.5), Some(0.5)));
+        assert_eq!(at(&m, 0.0), (Some(0.5), Some(0.5)), "no order price: the last edit");
         m.moved(101.0, Vec::new());
-        (m.ml_applied, m.ml_model, m.pre_cap_usd) = (None, None, Some(40.0));
-        assert_eq!(at(&m, 100.0), (Some(1.5), Some(1.5), Some(30.0)), "a new size at one price is no move");
-        assert_eq!(at(&m, 101.0), (None, None, Some(40.0)));
+        (m.ml_applied, m.ml_model) = (None, None);
+        assert_eq!(at(&m, 100.0), (Some(1.5), Some(1.5)), "a new size at one price is no move");
+        assert_eq!(at(&m, 101.0), (None, None));
     }
 
     #[test]

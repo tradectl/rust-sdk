@@ -139,8 +139,8 @@ pub struct TradeMl {
     /// The size booked for this fill; 1 when unscored. On mode: the model's
     /// size for the score at the fill (the order was sized earlier and may
     /// carry more or less, see `model_mult` and `applied`). Shadow: the size
-    /// on mode would have sent, after `maxOrderUsd`, the Free cap and the
-    /// venue's minimum, so `pnl_with_ml` uses it.
+    /// on mode would have sent, after `maxOrderUsd` and the venue's minimum,
+    /// so `pnl_with_ml` uses it.
     #[serde(default = "one")]
     pub mult: f64,
     /// The model's own size for this trade (e.g. 0.5, 1 or 1.5), before any
