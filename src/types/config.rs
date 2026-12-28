@@ -137,9 +137,9 @@ impl CollectConfig {
         let mut out = Vec::new();
         if let Some(bad) = self.symbols.iter().find(|s| {
             let s = s.trim();
-            s.is_empty() || s.len() > 32 || !s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            s.is_empty() || s.len() > 32 || !s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-:@/".contains(&c))
         }) {
-            out.push(format!("collect.symbols: '{bad}' is not a symbol (letters, digits, '_' or '-')"));
+            out.push(format!("collect.symbols: '{bad}' is not a symbol (letters, digits, '_', '-', ':', '@' or '/')"));
         }
         if !matches!(self.depth, 0 | 5 | 10 | 20) {
             out.push(format!("collect.depth: {} — must be 0, 5, 10 or 20", self.depth));
@@ -150,14 +150,10 @@ impl CollectConfig {
         out
     }
 
-    /// The symbols to collect, upper-cased, empty and repeated ones dropped.
-    /// Hyperliquid's lots of a thousand keep their small `k` (`kPEPE`).
+    /// The symbols to collect as the venue spells them ([`crate::coin::spelled`]),
+    /// empty and repeated ones dropped.
     pub fn active_symbols(&self) -> Vec<String> {
-        let upper = |s: &str| match s.strip_prefix('k') {
-            Some(rest) if rest.len() > 1 && rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) => s.to_string(),
-            _ => s.to_uppercase(),
-        };
-        let mut v: Vec<String> = self.symbols.iter().map(|s| upper(s.trim())).filter(|s| !s.is_empty()).collect();
+        let mut v: Vec<String> = self.symbols.iter().map(|s| crate::coin::spelled(s)).filter(|s| !s.is_empty()).collect();
         v.sort();
         v.dedup();
         v
@@ -447,8 +443,15 @@ fn default_lab_control() -> String { "full".into() }
 impl BotConfig {
     /// Returns `true` if any symbol is traded by strategies with different
     /// directions, requiring the exchange to be in hedge (dual-side) mode.
+    /// Hyperliquid has no such mode, so there its live strategies alone count:
+    /// a paper strategy keeps a position of its own.
     pub fn requires_hedge_mode(&self) -> bool {
-        opposite_directions_share_a_symbol(self.strats.iter())
+        self.opposite_directions(self.strats.iter())
+    }
+
+    fn opposite_directions<'a>(&self, strats: impl Iterator<Item = &'a StratEntry>) -> bool {
+        let live_only = self.api.provider == "Hyperliquid";
+        opposite_directions_share_a_symbol(strats.filter(|s| !(live_only && s.is_emulator)))
     }
 }
 
@@ -973,7 +976,8 @@ pub fn check_run_config(config: &BotConfig) -> Vec<String> {
         }
 
         // Any case, like the runner's `parse_market_type`.
-        if !VALID_MARKET_TYPES.contains(&strat.market_type.to_uppercase().as_str()) {
+        let spot = strat.market_type.eq_ignore_ascii_case("SPOT") && config.api.provider == "Hyperliquid";
+        if !spot && !VALID_MARKET_TYPES.contains(&strat.market_type.to_uppercase().as_str()) {
             errors.push(format!(
                 "{prefix}.marketType '{}' is invalid — must be LINEAR or INVERSE",
                 strat.market_type
@@ -987,13 +991,26 @@ pub fn check_run_config(config: &BotConfig) -> Vec<String> {
         if config.api.provider == "Hyperliquid" && strat.market_type.eq_ignore_ascii_case("INVERSE") {
             errors.push(format!("{prefix}: Hyperliquid does not support INVERSE market type"));
         }
+
+        if spot && !strat.is_emulator {
+            errors.push(format!("{prefix}: Hyperliquid spot is for paper trading only"));
+        }
+        if spot && strat.direction == Side::Short {
+            errors.push(format!("{prefix}: a SHORT needs a perp market, spot can only be bought first"));
+        }
     }
 
-    let opposite = opposite_directions_share_a_symbol(enabled().map(|(_, s)| s));
+    let opposite = config.opposite_directions(enabled().map(|(_, s)| s));
     if config.api.provider == "Hyperliquid" {
         let env = config.api.env.as_deref().unwrap_or("live");
         if !["live", "testnet"].iter().any(|e| env.eq_ignore_ascii_case(e)) {
             errors.push(format!("api.env '{env}' is not a Hyperliquid environment: use \"live\" or \"testnet\""));
+        }
+        // One connection reads one market, the first strategy's.
+        let (spot, perp): (Vec<_>, Vec<_>) =
+            enabled().partition(|(_, s)| s.market_type.eq_ignore_ascii_case("SPOT"));
+        if !spot.is_empty() && !perp.is_empty() {
+            errors.push("Hyperliquid spot and perps need a bot each".to_string());
         }
         // The venue nets a coin's longs and shorts into one position.
         if config.api.hedge_mode == Some(true) {
@@ -2908,15 +2925,49 @@ mod run_config_tests {
     #[test]
     fn hyperliquid_has_one_position_per_coin() {
         let mut c = bot("Hyperliquid", vec![
-            entry(serde_json::json!({ "direction": "LONG" })),
-            entry(serde_json::json!({ "direction": "SHORT" })),
+            entry(serde_json::json!({ "direction": "LONG", "isEmulator": false })),
+            entry(serde_json::json!({ "direction": "SHORT", "isEmulator": false })),
         ]);
+        c.api.wallet_address = Some("0x1".into());
+        c.api.private_key = Some("k".into());
         let errors = check_run_config(&c);
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains("two sub-accounts"));
         c.strats.pop();
         c.api.hedge_mode = Some(true);
         assert_eq!(check_run_config(&c), ["Hyperliquid has no hedge mode: remove api.hedgeMode"]);
+    }
+
+    /// A paper strategy keeps a position of its own, on Hyperliquid too.
+    #[test]
+    fn paper_longs_and_shorts_share_a_coin_on_hyperliquid() {
+        let side = |d: &str, paper: bool| entry(serde_json::json!({ "direction": d, "isEmulator": paper }));
+        let mut c = bot("Hyperliquid", vec![side("LONG", true), side("SHORT", true)]);
+        assert!(check_run_config(&c).is_empty() && !c.requires_hedge_mode());
+        c.api.wallet_address = Some("0x1".into());
+        c.api.private_key = Some("k".into());
+        c.strats = vec![side("LONG", false), side("SHORT", true)];
+        assert!(check_run_config(&c).is_empty() && !c.requires_hedge_mode());
+        c.strats = vec![side("LONG", false), side("SHORT", false)];
+        assert!(check_run_config(&c)[0].contains("two sub-accounts") && c.requires_hedge_mode());
+    }
+
+    #[test]
+    fn hyperliquid_spot_is_for_paper_longs() {
+        let spot = |v: serde_json::Value| {
+            let mut e = entry(v);
+            e.market_type = "spot".into();
+            e
+        };
+        let long = || spot(serde_json::json!({ "direction": "LONG" }));
+        let mut c = bot("Hyperliquid", vec![long()]);
+        assert!(check_run_config(&c).is_empty(), "{:?}", check_run_config(&c));
+        c.strats = vec![spot(serde_json::json!({ "direction": "SHORT" }))];
+        assert_eq!(check_run_config(&c), ["strats[0]: a SHORT needs a perp market, spot can only be bought first"]);
+        c.strats = vec![long(), entry(serde_json::json!({}))];
+        assert_eq!(check_run_config(&c), ["Hyperliquid spot and perps need a bot each"]);
+        c.strats = vec![spot(serde_json::json!({ "direction": "LONG", "isEmulator": false }))];
+        assert!(check_run_config(&c).contains(&"strats[0]: Hyperliquid spot is for paper trading only".to_string()));
     }
 
     #[test]

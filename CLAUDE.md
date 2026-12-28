@@ -320,6 +320,7 @@ pub trait MarketAdapter: Send + Sync {
 
     // Account
     fn get_fees(&self) -> MarketFees;
+    fn fees_for(&self, symbol: &str) -> MarketFees;   // a Hyperliquid builder's coin has rates of its own
     fn get_leverage(&self, symbol: &str) -> f64;
     async fn set_leverage(&self, symbol: &str, leverage: f64) -> ExchangeResult<()>;
     async fn get_balance(&self) -> ExchangeResult<f64>;
@@ -460,7 +461,7 @@ pub struct BotConfig {
 
 **ApiConfig.provider** values: `Binance`, `Bybit`, `OKX`, `Hyperliquid`, `HTX`, `Gate`, `Bitget`.
 
-**`check_run_config(&BotConfig) -> Vec<String>`** (`types/config.rs`): the rules a config must meet to run (`VALID_PROVIDERS` = Binance/Bybit/Hyperliquid, `VALID_MARKET_TYPES` = LINEAR/INVERSE, on Bybit `BYBIT_ENVS` for `api.env`, live credentials, name/type, pairs, hedge mode, `validate_leverage`, and for Hyperliquid the network name, linear only, no hedge mode and one direction per coin). Reads enabled entries only; no strategy at all passes (skeleton bot). The CLI run/reload and the bot's import must both call it, so a config one accepts the other never refuses.
+**`check_run_config(&BotConfig) -> Vec<String>`** (`types/config.rs`): the rules a config must meet to run (`VALID_PROVIDERS` = Binance/Bybit/Hyperliquid, `VALID_MARKET_TYPES` = LINEAR/INVERSE, on Bybit `BYBIT_ENVS` for `api.env`, live credentials, name/type, pairs, hedge mode, `validate_leverage`, and for Hyperliquid the network name, linear or paper-only spot longs, no hedge mode and one direction per coin among the live strategies). Reads enabled entries only; no strategy at all passes (skeleton bot). The CLI run/reload and the bot's import must both call it, so a config one accepts the other never refuses.
 ## BotState
 
 Shared state for MCP/AI access to live runner data. RwLock-based for concurrent reads.
