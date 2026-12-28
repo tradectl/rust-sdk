@@ -182,6 +182,9 @@ pub trait MarketAdapter: Send + Sync {
 
     // ── Account ──────────────────────────────────────────────────
     fn get_fees(&self) -> MarketFees;
+    /// What a fill of `symbol` costs: `get_fees` where a venue's coins do not
+    /// differ in it.
+    fn fees_for(&self, symbol: &str) -> MarketFees;
     fn get_leverage(&self, symbol: &str) -> f64;
     /// Authoritative current leverage for `symbol`, fetching from the exchange
     /// when the local cache is cold. `get_leverage` is a pure cache read that

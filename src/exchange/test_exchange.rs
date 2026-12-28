@@ -523,6 +523,7 @@ impl MarketAdapter for TestExchange {
     fn get_fees(&self) -> MarketFees {
         self.fees
     }
+    fn fees_for(&self, _symbol: &str) -> MarketFees { self.get_fees() }
 
     fn get_leverage(&self, symbol: &str) -> f64 {
         self.leverage_map
