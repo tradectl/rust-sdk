@@ -752,6 +752,56 @@ pub struct ApiConfig {
     /// bootstrap, so a change is a restart like every other `api` change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leverage: Option<LeverageTarget>,
+    /// The margin mode the bot sets on each traded symbol: `"cross"` or
+    /// `"isolated"`. The exchange refuses the change while the symbol has a
+    /// position or an open order, so such a symbol is retried later. Absent
+    /// means the account's own setting stands. Binance futures only, see
+    /// [`validate_margin_mode`]. Read at bootstrap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_mode: Option<MarginMode>,
+}
+
+/// `api.marginMode`: how a symbol's positions are backed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarginMode {
+    /// The whole account balance backs the position.
+    Cross,
+    /// Only the margin put into the position backs it.
+    Isolated,
+}
+
+impl MarginMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MarginMode::Cross => "cross",
+            MarginMode::Isolated => "isolated",
+        }
+    }
+}
+
+impl std::fmt::Display for MarginMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl serde::Serialize for MarginMode {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for MarginMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        match v.as_str() {
+            Some(t) if t.eq_ignore_ascii_case("cross") => Ok(MarginMode::Cross),
+            Some(t) if t.eq_ignore_ascii_case("isolated") => Ok(MarginMode::Isolated),
+            _ => Err(serde::de::Error::custom(format!(
+                "api.marginMode: {v} is not \"cross\" or \"isolated\""
+            ))),
+        }
+    }
 }
 
 /// `api.leverage`: what the bot sets on the venue per symbol.
@@ -840,6 +890,18 @@ pub fn validate_leverage(config: &BotConfig) -> Result<(), String> {
              use a number for a paper-only bot"
                 .to_string(),
         );
+    }
+    Ok(())
+}
+
+/// The rule `api.marginMode` must meet beyond its own syntax. Shared by the
+/// CLI and the Lab import, like [`validate_leverage`].
+pub fn validate_margin_mode(config: &BotConfig) -> Result<(), String> {
+    if config.api.margin_mode.is_some() && !config.api.provider.eq_ignore_ascii_case("binance") {
+        return Err(format!(
+            "api.marginMode is supported on Binance futures only (provider is {})",
+            config.api.provider
+        ));
     }
     Ok(())
 }
@@ -1036,6 +1098,9 @@ pub fn check_run_config(config: &BotConfig) -> Vec<String> {
     if let Err(e) = validate_leverage(config) {
         errors.push(e);
     }
+    if let Err(e) = validate_margin_mode(config) {
+        errors.push(e);
+    }
 
     // With a strategy, a bad `collect` block only turns the collector off (the
     // bot reports why); it must never keep a trading bot from starting.
@@ -1065,6 +1130,7 @@ impl Default for ApiConfig {
             env: None,
             entry_budget: None,
             leverage: None,
+            margin_mode: None,
         }
     }
 }
@@ -2624,6 +2690,37 @@ mod leverage_tests {
         assert_eq!(a.leverage, None);
         let out = serde_json::to_value(&a).unwrap();
         assert!(out.get("leverage").is_none(), "absent must stay absent: {out}");
+    }
+
+    #[test]
+    fn margin_mode_takes_two_words_and_is_absent_unless_set() {
+        for (word, mode) in [("cross", MarginMode::Cross), ("Isolated", MarginMode::Isolated)] {
+            let a = api(&format!(r#"{{"marginMode":"{word}"}}"#)).unwrap();
+            assert_eq!(a.margin_mode, Some(mode));
+            assert_eq!(serde_json::to_value(&a).unwrap()["marginMode"], mode.as_str());
+        }
+        let absent = serde_json::to_value(api("{}").unwrap()).unwrap();
+        assert!(absent.get("marginMode").is_none(), "absent must stay absent: {absent}");
+        for bad in [r#""crossed""#, "true", "null_"] {
+            assert!(api(&format!(r#"{{"marginMode":{bad}}}"#)).is_err(), "{bad}");
+        }
+        let err = api(r#"{"marginMode":"both"}"#).unwrap_err();
+        assert!(err.contains("api.marginMode") && err.contains("both"), "{err}");
+    }
+
+    #[test]
+    fn margin_mode_is_refused_off_binance() {
+        let mut c: BotConfig = bot("Binance", None, &[true]);
+        c.api.margin_mode = Some(MarginMode::Cross);
+        assert!(validate_margin_mode(&c).is_ok());
+        for provider in ["bybit", "Hyperliquid"] {
+            c.api.provider = provider.into();
+            assert!(validate_margin_mode(&c).unwrap_err().contains(provider));
+            assert!(check_run_config(&c).iter().any(|e| e.contains("api.marginMode")));
+            c.api.margin_mode = None;
+            assert!(validate_margin_mode(&c).is_ok());
+            c.api.margin_mode = Some(MarginMode::Cross);
+        }
     }
 
     #[test]
