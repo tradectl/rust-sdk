@@ -320,6 +320,7 @@ pub trait MarketAdapter: Send + Sync {
 
     // Account
     fn get_fees(&self) -> MarketFees;
+    fn fees_for(&self, symbol: &str) -> MarketFees;   // a Hyperliquid builder's coin has rates of its own
     fn get_leverage(&self, symbol: &str) -> f64;
     async fn set_leverage(&self, symbol: &str, leverage: f64) -> ExchangeResult<()>;
     async fn get_balance(&self) -> ExchangeResult<f64>;
@@ -444,13 +445,13 @@ Three more constructors, for errors that never pass through a response parser:
 ```rust
 pub struct BotConfig {
     pub telegram: Option<TelegramConfig>,      // bot_token, chat_id, send_interval
-    pub api: ApiConfig,                        // provider, key, secret, ws, wallet_address, private_key, passphrase, autoAdjustLeverage, hedgeMode, entryBudget, leverage (N | "max", Binance, Bybit and Hyperliquid — validate_leverage)
+    pub api: ApiConfig,                        // provider, key, secret, ws, wallet_address, private_key, passphrase, autoAdjustLeverage, hedgeMode, entryBudget, leverage (N | "max", Binance, Bybit and Hyperliquid — validate_leverage), marginMode ("cross" | "isolated", Binance futures — validate_margin_mode)
     pub limits: Option<LimitsConfig>,          // max_loss_limit
     pub db: Option<DbConfig>,                  // path
     pub log: Option<LogConfig>,                // path, mode, level
     pub monitor: Option<MonitorConfig>,        // host (0.0.0.0), port (9100)
     pub paper: Option<PaperSettings>,          // latency_ms, jitter_ms
-    pub strats: Vec<StratEntry>,               // name, type, marketType, isEmulator, pairs, params, direction, shadow, promotion, trigger, pairSelector
+    pub strats: Vec<StratEntry>,               // name, type, marketType, isEmulator, pairs, params, direction, shadow, promotion, trigger, pairSelector, ml (in params: types/ml.rs MlConfig, StratEntry::ml())
     // NOTE: autoAdjustLeverage lives on ApiConfig (api.autoAdjustLeverage), NOT here.
     pub mcp: Option<McpConfig>,                // enabled, host (127.0.0.1), port (9101)
     pub ai: Option<AiConfig>,                  // provider (anthropic/openai/ollama), model, api_key_env, telegram_agent
@@ -460,7 +461,7 @@ pub struct BotConfig {
 
 **ApiConfig.provider** values: `Binance`, `Bybit`, `OKX`, `Hyperliquid`, `HTX`, `Gate`, `Bitget`.
 
-**`check_run_config(&BotConfig) -> Vec<String>`** (`types/config.rs`): the rules a config must meet to run (`VALID_PROVIDERS` = Binance/Bybit/Hyperliquid, `VALID_MARKET_TYPES` = LINEAR/INVERSE, on Bybit `BYBIT_ENVS` for `api.env`, live credentials, name/type, pairs, hedge mode, `validate_leverage`, and for Hyperliquid the network name, linear only, no hedge mode and one direction per coin). Reads enabled entries only; no strategy at all passes (skeleton bot). The CLI run/reload and the bot's import must both call it, so a config one accepts the other never refuses.
+**`check_run_config(&BotConfig) -> Vec<String>`** (`types/config.rs`): the rules a config must meet to run (`VALID_PROVIDERS` = Binance/Bybit/Hyperliquid, `VALID_MARKET_TYPES` = LINEAR/INVERSE, on Bybit `BYBIT_ENVS` for `api.env`, live credentials, name/type, pairs, hedge mode, `validate_leverage`, and for Hyperliquid the network name, linear or paper-only spot longs, no hedge mode and one direction per coin among the live strategies). Reads enabled entries only; no strategy at all passes (skeleton bot). The CLI run/reload and the bot's import must both call it, so a config one accepts the other never refuses.
 ## BotState
 
 Shared state for MCP/AI access to live runner data. RwLock-based for concurrent reads.
