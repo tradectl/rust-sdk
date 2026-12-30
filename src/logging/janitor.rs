@@ -154,7 +154,7 @@ fn gzip_file(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// A failed compression leaves no partial `.gz` behind.
@@ -332,7 +332,7 @@ mod tests {
 
     /// Tiny self-contained TempDir helper so we don't pull in the `tempfile`
     /// crate just for tests. Cleans up on drop.
-    mod tempdir_lite {
+    pub(in crate::logging) mod tempdir_lite {
         use std::path::{Path, PathBuf};
         pub struct TempDir(PathBuf);
         impl TempDir {
