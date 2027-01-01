@@ -121,7 +121,7 @@ impl Default for RecordingConfig {
 pub struct CollectConfig {
     #[serde(default)]
     pub symbols: Vec<String>,
-    /// Depth levels: 0 (none), 5, 10 or 20. Binance futures only.
+    /// Depth levels: 0 (none), 5, 10 or 20. Binance futures and Hyperliquid only.
     #[serde(default)]
     pub depth: u32,
     /// `LINEAR`, `INVERSE` or `SPOT`. Absent: the strategies' market, or
@@ -137,9 +137,9 @@ impl CollectConfig {
         let mut out = Vec::new();
         if let Some(bad) = self.symbols.iter().find(|s| {
             let s = s.trim();
-            s.is_empty() || s.len() > 32 || !s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            s.is_empty() || s.len() > 32 || !s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-:@/".contains(&c))
         }) {
-            out.push(format!("collect.symbols: '{bad}' is not a symbol (letters, digits, '_' or '-')"));
+            out.push(format!("collect.symbols: '{bad}' is not a symbol (letters, digits, '_', '-', ':', '@' or '/')"));
         }
         if !matches!(self.depth, 0 | 5 | 10 | 20) {
             out.push(format!("collect.depth: {} — must be 0, 5, 10 or 20", self.depth));
@@ -150,9 +150,10 @@ impl CollectConfig {
         out
     }
 
-    /// The symbols to collect, upper-cased, empty and repeated ones dropped.
+    /// The symbols to collect as the venue spells them ([`crate::coin::spelled`]),
+    /// empty and repeated ones dropped.
     pub fn active_symbols(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.symbols.iter().map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()).collect();
+        let mut v: Vec<String> = self.symbols.iter().map(|s| crate::coin::spelled(s)).filter(|s| !s.is_empty()).collect();
         v.sort();
         v.dedup();
         v
@@ -442,8 +443,15 @@ fn default_lab_control() -> String { "full".into() }
 impl BotConfig {
     /// Returns `true` if any symbol is traded by strategies with different
     /// directions, requiring the exchange to be in hedge (dual-side) mode.
+    /// Hyperliquid has no such mode, so there its live strategies alone count:
+    /// a paper strategy keeps a position of its own.
     pub fn requires_hedge_mode(&self) -> bool {
-        opposite_directions_share_a_symbol(self.strats.iter())
+        self.opposite_directions(self.strats.iter())
+    }
+
+    fn opposite_directions<'a>(&self, strats: impl Iterator<Item = &'a StratEntry>) -> bool {
+        let live_only = self.api.provider == "Hyperliquid";
+        opposite_directions_share_a_symbol(strats.filter(|s| !(live_only && s.is_emulator)))
     }
 }
 
@@ -664,7 +672,8 @@ impl TelegramConfig {
 /// Exchange API credentials.
 ///
 /// Binance/Bybit: `key` + `secret` (standard API key pair).
-/// Hyperliquid: `wallet_address` + `private_key` (on-chain wallet auth).
+/// Hyperliquid: `wallet_address` + `private_key`. The key signs every order;
+/// use an API wallet's, which can trade and cannot withdraw.
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiConfig {
@@ -674,10 +683,11 @@ pub struct ApiConfig {
     pub key: String,
     #[serde(default)]
     pub secret: String,
-    /// Hyperliquid wallet address (0x...).
+    /// The Hyperliquid account that holds the money (0x...), not the API
+    /// wallet's address. A sub-account is named here by its own address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wallet_address: Option<String>,
-    /// Hyperliquid private key for signing.
+    /// The private key of that account, or of an API wallet approved for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_key: Option<String>,
     /// OKX / Bitget passphrase (required for these exchanges).
@@ -721,7 +731,9 @@ pub struct ApiConfig {
     /// environments are not interchangeable: Bybit's demo trading carries
     /// real market data with simulated fills, while its testnet's books are
     /// empty, so a strategy rehearsed on testnet has been rehearsed against
-    /// nothing. Bybit only; other adapters ignore it.
+    /// nothing. Bybit takes all three; Hyperliquid has `"live"` and
+    /// `"testnet"`; other adapters ignore it. A name the venue does not have
+    /// is refused at start, never read as live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<String>,
     /// Entry order budget — how fast this bot may place and chase entries on
@@ -736,10 +748,60 @@ pub struct ApiConfig {
     /// or `"max"` for the symbol's exchange maximum. Always capped at that
     /// maximum. A symbol holding a position is left alone until it is flat.
     /// Absent means the bot never chooses a leverage (the account's own
-    /// setting stands). Binance only — see [`validate_leverage`]. Read at
+    /// setting stands). Binance, Bybit and Hyperliquid, see [`validate_leverage`]. Read at
     /// bootstrap, so a change is a restart like every other `api` change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leverage: Option<LeverageTarget>,
+    /// The margin mode the bot sets on each traded symbol: `"cross"` or
+    /// `"isolated"`. The exchange refuses the change while the symbol has a
+    /// position or an open order, so such a symbol is retried later. Absent
+    /// means the account's own setting stands. Binance futures only, see
+    /// [`validate_margin_mode`]. Read at bootstrap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_mode: Option<MarginMode>,
+}
+
+/// `api.marginMode`: how a symbol's positions are backed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarginMode {
+    /// The whole account balance backs the position.
+    Cross,
+    /// Only the margin put into the position backs it.
+    Isolated,
+}
+
+impl MarginMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MarginMode::Cross => "cross",
+            MarginMode::Isolated => "isolated",
+        }
+    }
+}
+
+impl std::fmt::Display for MarginMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl serde::Serialize for MarginMode {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for MarginMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        match v.as_str() {
+            Some(t) if t.eq_ignore_ascii_case("cross") => Ok(MarginMode::Cross),
+            Some(t) if t.eq_ignore_ascii_case("isolated") => Ok(MarginMode::Isolated),
+            _ => Err(serde::de::Error::custom(format!(
+                "api.marginMode: {v} is not \"cross\" or \"isolated\""
+            ))),
+        }
+    }
 }
 
 /// `api.leverage`: what the bot sets on the venue per symbol.
@@ -810,9 +872,9 @@ impl<'de> serde::Deserialize<'de> for LeverageTarget {
 /// the respawn, with the book left open.
 pub fn validate_leverage(config: &BotConfig) -> Result<(), String> {
     let Some(target) = config.api.leverage else { return Ok(()) };
-    if !config.api.provider.eq_ignore_ascii_case("binance") {
+    if !["binance", "bybit", "hyperliquid"].iter().any(|v| config.api.provider.eq_ignore_ascii_case(v)) {
         return Err(format!(
-            "api.leverage is supported on Binance only (provider is {})",
+            "api.leverage is supported on Binance, Bybit and Hyperliquid only (provider is {})",
             config.api.provider
         ));
     }
@@ -832,10 +894,72 @@ pub fn validate_leverage(config: &BotConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// The rule `api.marginMode` must meet beyond its own syntax. Shared by the
+/// CLI and the Lab import, like [`validate_leverage`].
+pub fn validate_margin_mode(config: &BotConfig) -> Result<(), String> {
+    if config.api.margin_mode.is_some() && !config.api.provider.eq_ignore_ascii_case("binance") {
+        return Err(format!(
+            "api.marginMode is supported on Binance futures only (provider is {})",
+            config.api.provider
+        ));
+    }
+    Ok(())
+}
+
 /// Providers a bot runs on.
 pub const VALID_PROVIDERS: &[&str] = &["Binance", "Bybit", "Hyperliquid"];
 /// Market types a bot runs, in any case.
 pub const VALID_MARKET_TYPES: &[&str] = &["LINEAR", "INVERSE"];
+
+/// Names `api.env` takes on Bybit, in any case; empty is live. The adapter's
+/// `BybitEnv::parse` must take the same ones.
+pub const BYBIT_ENVS: &[&str] = &["live", "demo", "testnet", "test"];
+
+/// The refusal of an `api.env` Bybit does not have.
+pub fn unknown_bybit_env(name: &str) -> String {
+    format!("unknown api.env '{name}' — must be one of: live, demo, testnet")
+}
+
+/// What is wrong with the strategies' `ml` blocks (ML order sizer).
+///
+/// Not part of [`check_run_config`]: a bad block must never stop the bot or
+/// its other strategies. At run time the sizer refuses it for that one
+/// strategy and leaves its orders at ×1 ([`crate::types::ml`]). Saves from the
+/// Lab and the AI are refused with these words, and `tradectl config
+/// validate` shows them. A switched-off block is only checked for parsing.
+pub fn ml_problems(config: &BotConfig) -> Vec<String> {
+    ml_problem_list(config).into_iter().map(|(i, _, p)| format!("strats[{i}].{p}")).collect()
+}
+
+/// The `ml` problems `new` has and `old` did not. A strategy is matched by its
+/// id (its name when it has none), not by its index: removing an entry before
+/// a strategy whose block was already bad must not read as a new problem.
+pub fn ml_problems_added(old: &BotConfig, new: &BotConfig) -> Vec<String> {
+    let had: std::collections::HashSet<(String, String)> =
+        ml_problem_list(old).into_iter().map(|(_, k, p)| (k, p)).collect();
+    ml_problem_list(new)
+        .into_iter()
+        .filter(|(_, k, p)| !had.contains(&(k.clone(), p.clone())))
+        .map(|(i, _, p)| format!("strats[{i}].{p}"))
+        .collect()
+}
+
+/// (index, strategy key, problem) for every enabled strategy's block.
+fn ml_problem_list(config: &BotConfig) -> Vec<(usize, String, String)> {
+    let mut out = Vec::new();
+    for (i, strat) in config.strats.iter().enumerate().filter(|(_, s)| !s.disable) {
+        let key = match strat.id.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => format!("id:{id}"),
+            None => format!("name:{}", strat.name),
+        };
+        match strat.ml() {
+            Ok(Some(ml)) if ml.enabled => out.extend(ml.problems_here().into_iter().map(|p| (i, key.clone(), p))),
+            Ok(_) => {}
+            Err(e) => out.push((i, key, e.to_string())),
+        }
+    }
+    out
+}
 
 /// The rules a config must meet to run, as reasons (empty = valid). One
 /// function so the CLI (start and every reload) and the bot's import path
@@ -855,6 +979,14 @@ pub fn check_run_config(config: &BotConfig) -> Vec<String> {
             config.api.provider,
             VALID_PROVIDERS.join(", ")
         ));
+    }
+
+    if config.api.provider == "Bybit" {
+        if let Some(name) = config.api.env.as_deref() {
+            if !name.is_empty() && !BYBIT_ENVS.iter().any(|e| e.eq_ignore_ascii_case(name)) {
+                errors.push(unknown_bybit_env(name));
+            }
+        }
     }
 
     // Credentials are needed for live entries only.
@@ -906,7 +1038,8 @@ pub fn check_run_config(config: &BotConfig) -> Vec<String> {
         }
 
         // Any case, like the runner's `parse_market_type`.
-        if !VALID_MARKET_TYPES.contains(&strat.market_type.to_uppercase().as_str()) {
+        let spot = strat.market_type.eq_ignore_ascii_case("SPOT") && config.api.provider == "Hyperliquid";
+        if !spot && !VALID_MARKET_TYPES.contains(&strat.market_type.to_uppercase().as_str()) {
             errors.push(format!(
                 "{prefix}.marketType '{}' is invalid — must be LINEAR or INVERSE",
                 strat.market_type
@@ -917,17 +1050,44 @@ pub fn check_run_config(config: &BotConfig) -> Vec<String> {
             errors.push(format!("{prefix}.pairs is empty — at least one pair is required (or configure pairSelector)"));
         }
 
-        if config.api.provider == "Hyperliquid" && strat.market_type == "INVERSE" {
+        if config.api.provider == "Hyperliquid" && strat.market_type.eq_ignore_ascii_case("INVERSE") {
             errors.push(format!("{prefix}: Hyperliquid does not support INVERSE market type"));
+        }
+
+        if spot && !strat.is_emulator {
+            errors.push(format!("{prefix}: Hyperliquid spot is for paper trading only"));
+        }
+        if spot && strat.direction == Side::Short {
+            errors.push(format!("{prefix}: a SHORT needs a perp market, spot can only be bought first"));
         }
     }
 
-    // Opposite directions on one symbol need hedgeMode set to true: unset
-    // (auto-detect) is too risky, as on a one-way account every order that
-    // carries positionSide fails.
-    if opposite_directions_share_a_symbol(enabled().map(|(_, s)| s))
-        && config.api.hedge_mode != Some(true)
-    {
+    let opposite = config.opposite_directions(enabled().map(|(_, s)| s));
+    if config.api.provider == "Hyperliquid" {
+        let env = config.api.env.as_deref().unwrap_or("live");
+        if !["live", "testnet"].iter().any(|e| env.eq_ignore_ascii_case(e)) {
+            errors.push(format!("api.env '{env}' is not a Hyperliquid environment: use \"live\" or \"testnet\""));
+        }
+        // One connection reads one market, the first strategy's.
+        let (spot, perp): (Vec<_>, Vec<_>) =
+            enabled().partition(|(_, s)| s.market_type.eq_ignore_ascii_case("SPOT"));
+        if !spot.is_empty() && !perp.is_empty() {
+            errors.push("Hyperliquid spot and perps need a bot each".to_string());
+        }
+        // The venue nets a coin's longs and shorts into one position.
+        if config.api.hedge_mode == Some(true) {
+            errors.push("Hyperliquid has no hedge mode: remove api.hedgeMode".to_string());
+        }
+        if opposite {
+            errors.push(
+                "strategies with opposite directions (LONG+SHORT) share a symbol, and Hyperliquid \
+                 nets them into one position: run them as two bots on two sub-accounts"
+                    .to_string(),
+            );
+        }
+    } else if opposite && config.api.hedge_mode != Some(true) {
+        // Unset (auto-detect) is too risky: on a one-way account every order
+        // that carries positionSide fails.
         errors.push(
             "strategies with opposite directions (LONG+SHORT) share a symbol but \
              api.hedgeMode is not set to true — set \"hedgeMode\": true in the api config"
@@ -936,6 +1096,9 @@ pub fn check_run_config(config: &BotConfig) -> Vec<String> {
     }
 
     if let Err(e) = validate_leverage(config) {
+        errors.push(e);
+    }
+    if let Err(e) = validate_margin_mode(config) {
         errors.push(e);
     }
 
@@ -967,6 +1130,7 @@ impl Default for ApiConfig {
             env: None,
             entry_budget: None,
             leverage: None,
+            margin_mode: None,
         }
     }
 }
@@ -1134,6 +1298,13 @@ pub struct StratEntry {
     pub params: HashMap<String, serde_json::Value>,
 }
 
+impl StratEntry {
+    /// The entry's `ml` block (order-size multiplier), if any. See [`crate::types::ml`].
+    pub fn ml(&self) -> Result<Option<crate::types::ml::MlConfig>, String> {
+        crate::types::ml::ml_from_params(&self.params)
+    }
+}
+
 /// Shadow parameter optimization configuration.
 ///
 /// Runs alternative parameter sets on paper alongside the live strategy,
@@ -1212,6 +1383,9 @@ pub struct ShadowConstraint {
 }
 
 impl ShadowConfig {
+    /// More than this many combinations of the ranges are refused.
+    pub const MAX_RANGE_VARIANTS: usize = 10_000;
+
     /// Expand inline parameter ranges into explicit variants via cartesian product.
     ///
     /// Range params are objects with `min`, `max`, `step` keys:
@@ -1235,7 +1409,7 @@ impl ShadowConfig {
                         let mut values = Vec::new();
                         let mut v = min;
                         // epsilon tolerance for float rounding at boundary
-                        while v <= max + step * 0.01 {
+                        while v <= max + step * 0.01 && values.len() <= Self::MAX_RANGE_VARIANTS {
                             values.push((v * 1e8).round() / 1e8);
                             v += step;
                         }
@@ -1246,6 +1420,12 @@ impl ShadowConfig {
         }
 
         if range_params.is_empty() {
+            return;
+        }
+        // A step too fine would take all the memory before anything trades.
+        let count = range_params.iter().fold(1usize, |n, (_, v)| n.saturating_mul(v.len()));
+        if count > Self::MAX_RANGE_VARIANTS {
+            log::error!("[shadow] the ranges make {count} variants, more than {}: none is run. Use larger steps", Self::MAX_RANGE_VARIANTS);
             return;
         }
 
@@ -1694,6 +1874,18 @@ mod tests {
         let last = &sc.variants[8];
         assert_eq!(last.params.get("entryDistance").unwrap().as_f64().unwrap(), 0.24);
         assert_eq!(last.params.get("takeProfit").unwrap().as_f64().unwrap(), 0.12);
+    }
+
+    #[test]
+    fn shadow_ranges_of_millions_of_steps_make_no_variant() {
+        for step in ["0.00001", "1e-300"] {
+            let mut sc: ShadowConfig = serde_json::from_str(&format!(
+                r#"{{"enabled": true, "takeProfit": {{"min": 0.1, "max": 5, "step": {step}}}, "stopLoss": {{"min": 0.1, "max": 5, "step": {step}}}}}"#
+            ))
+            .unwrap();
+            sc.expand_ranges();
+            assert!(sc.variants.is_empty());
+        }
     }
 
     #[test]
@@ -2325,6 +2517,27 @@ mod resource_config_tests {
         assert_eq!(cfg.resolve(), (DEFAULT_RESOURCE_LEVEL, Vec::new()));
     }
 
+    /// A bad block the running doc already has is not "added" when an entry
+    /// before it goes and its index moves; a new problem still is.
+    #[test]
+    fn ml_problems_added_match_by_strategy_id_not_index() {
+        use super::{ml_problems, ml_problems_added, BotConfig};
+        let doc = |strats: &str| -> BotConfig { serde_json::from_str(&format!(r#"{{"strats":[{strats}]}}"#)).unwrap() };
+        let a = r#"{"id":"a","name":"A","type":"shot","marketType":"LINEAR"}"#;
+        let bad = r#"{"id":"b","name":"B","type":"shot","marketType":"LINEAR","ml":{"enabled":true,"model":"m.txt","sizeHigh":5}}"#;
+        let old = doc(&format!("{a},{bad}"));
+        assert_eq!(ml_problems(&old).len(), 1);
+        assert!(ml_problems(&old)[0].starts_with("strats[1].ml."), "{:?}", ml_problems(&old));
+        assert!(ml_problems_added(&old, &doc(bad)).is_empty(), "removing A must not add B's old problem");
+        let worse = r#"{"id":"b","name":"B","type":"shot","marketType":"LINEAR","ml":{"enabled":true,"model":"","sizeHigh":5}}"#;
+        let added = ml_problems_added(&old, &doc(worse));
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert!(added[0].starts_with("strats[0].ml.model"), "{added:?}");
+        // Another strategy with the same bad block is new.
+        let twin = r#"{"id":"c","name":"B","type":"shot","marketType":"LINEAR","ml":{"enabled":true,"model":"m.txt","sizeHigh":5}}"#;
+        assert_eq!(ml_problems_added(&old, &doc(&format!("{a},{bad},{twin}"))).len(), 1);
+    }
+
     #[test]
     fn resources_absent_block_is_the_default() {
         let cfg: BotConfig = serde_json::from_str(r#"{"strats":[]}"#).unwrap();
@@ -2480,6 +2693,37 @@ mod leverage_tests {
     }
 
     #[test]
+    fn margin_mode_takes_two_words_and_is_absent_unless_set() {
+        for (word, mode) in [("cross", MarginMode::Cross), ("Isolated", MarginMode::Isolated)] {
+            let a = api(&format!(r#"{{"marginMode":"{word}"}}"#)).unwrap();
+            assert_eq!(a.margin_mode, Some(mode));
+            assert_eq!(serde_json::to_value(&a).unwrap()["marginMode"], mode.as_str());
+        }
+        let absent = serde_json::to_value(api("{}").unwrap()).unwrap();
+        assert!(absent.get("marginMode").is_none(), "absent must stay absent: {absent}");
+        for bad in [r#""crossed""#, "true", "null_"] {
+            assert!(api(&format!(r#"{{"marginMode":{bad}}}"#)).is_err(), "{bad}");
+        }
+        let err = api(r#"{"marginMode":"both"}"#).unwrap_err();
+        assert!(err.contains("api.marginMode") && err.contains("both"), "{err}");
+    }
+
+    #[test]
+    fn margin_mode_is_refused_off_binance() {
+        let mut c: BotConfig = bot("Binance", None, &[true]);
+        c.api.margin_mode = Some(MarginMode::Cross);
+        assert!(validate_margin_mode(&c).is_ok());
+        for provider in ["bybit", "Hyperliquid"] {
+            c.api.provider = provider.into();
+            assert!(validate_margin_mode(&c).unwrap_err().contains(provider));
+            assert!(check_run_config(&c).iter().any(|e| e.contains("api.marginMode")));
+            c.api.margin_mode = None;
+            assert!(validate_margin_mode(&c).is_ok());
+            c.api.margin_mode = Some(MarginMode::Cross);
+        }
+    }
+
+    #[test]
     fn ws_compression_is_off_unless_asked_and_written_only_when_on() {
         let a = api("{}").unwrap();
         assert!(!a.ws_compression);
@@ -2595,9 +2839,11 @@ mod leverage_tests {
             "strats": [], "collect": { "symbols": ["ethusdt", "BTCUSDT", " ", "BTCUSDT"] }
         }))
         .unwrap();
-        let k = c.collect.unwrap();
+        let mut k = c.collect.unwrap();
         assert_eq!((k.depth, k.market_type.as_deref()), (0, None));
         assert_eq!(k.active_symbols(), vec!["BTCUSDT".to_string(), "ETHUSDT".to_string()]);
+        k.symbols = ["kPEPE", "kava", "btc"].map(String::from).to_vec();
+        assert_eq!(k.active_symbols(), ["BTC", "KAVA", "kPEPE"]);
 
         let c: BotConfig = serde_json::from_value(serde_json::json!({
             "strats": [], "collect": { "symbols": ["BTCUSD_PERP"], "depth": 5, "marketType": "INVERSE" }
@@ -2612,9 +2858,11 @@ mod leverage_tests {
 
     #[test]
     fn validation_refuses_other_venues_and_max_without_keys() {
-        assert!(validate_leverage(&bot("Bybit", None, &[false])).is_ok(), "absent is always fine");
-        let e = validate_leverage(&bot("Bybit", Some(LeverageTarget::Fixed(10)), &[false])).unwrap_err();
-        assert!(e.contains("Binance only") && e.contains("Bybit"), "{e}");
+        assert!(validate_leverage(&bot("OKX", None, &[false])).is_ok(), "absent is always fine");
+        let e = validate_leverage(&bot("OKX", Some(LeverageTarget::Fixed(10)), &[false])).unwrap_err();
+        assert!(e.contains("Binance, Bybit and Hyperliquid only") && e.contains("OKX"), "{e}");
+        assert!(validate_leverage(&bot("Bybit", Some(LeverageTarget::Max), &[false])).is_ok());
+        assert!(validate_leverage(&bot("Hyperliquid", Some(LeverageTarget::Max), &[false])).is_ok());
         assert!(validate_leverage(&bot("Binance", Some(LeverageTarget::Fixed(10)), &[false])).is_ok());
         assert!(validate_leverage(&bot("binance", Some(LeverageTarget::Max), &[false, true])).is_ok());
         let e = validate_leverage(&bot("Binance", Some(LeverageTarget::Max), &[true, true])).unwrap_err();
@@ -2667,6 +2915,23 @@ mod run_config_tests {
             errors,
             ["unknown provider 'OKX' — must be one of: Binance, Bybit, Hyperliquid"]
         );
+    }
+
+    #[test]
+    fn a_misspelled_bybit_env_is_refused() {
+        let with = |provider: &str, env: Option<&str>| {
+            let mut c = bot(provider, vec![entry(serde_json::json!({}))]);
+            c.api.env = env.map(str::to_string);
+            check_run_config(&c)
+        };
+        assert_eq!(
+            with("Bybit", Some("dmeo")),
+            ["unknown api.env 'dmeo' — must be one of: live, demo, testnet"]
+        );
+        for ok in [None, Some(""), Some("live"), Some("demo"), Some("Demo"), Some("TESTNET"), Some("test")] {
+            assert!(with("Bybit", ok).is_empty(), "{ok:?}");
+        }
+        assert!(with("Binance", Some("dmeo")).is_empty(), "other venues ignore it");
     }
 
     #[test]
@@ -2731,8 +2996,75 @@ mod run_config_tests {
 
     #[test]
     fn hyperliquid_refuses_inverse() {
-        let c = bot("Hyperliquid", vec![entry(serde_json::json!({ "marketType": "INVERSE" }))]);
-        assert_eq!(check_run_config(&c), ["strats[0]: Hyperliquid does not support INVERSE market type"]);
+        for m in ["INVERSE", "inverse"] {
+            let c = bot("Hyperliquid", vec![entry(serde_json::json!({ "marketType": m }))]);
+            assert_eq!(check_run_config(&c), ["strats[0]: Hyperliquid does not support INVERSE market type"]);
+        }
+    }
+
+    /// An environment read as another one trades real money on a typo.
+    #[test]
+    fn hyperliquid_takes_live_and_testnet_only() {
+        let mut c = bot("Hyperliquid", vec![entry(serde_json::json!({}))]);
+        for ok in [None, Some("live"), Some("Testnet")] {
+            c.api.env = ok.map(str::to_string);
+            assert!(check_run_config(&c).is_empty(), "{ok:?}");
+        }
+        for bad in ["demo", "tesnet"] {
+            c.api.env = Some(bad.into());
+            assert_eq!(
+                check_run_config(&c),
+                [format!("api.env '{bad}' is not a Hyperliquid environment: use \"live\" or \"testnet\"")]
+            );
+        }
+    }
+
+    #[test]
+    fn hyperliquid_has_one_position_per_coin() {
+        let mut c = bot("Hyperliquid", vec![
+            entry(serde_json::json!({ "direction": "LONG", "isEmulator": false })),
+            entry(serde_json::json!({ "direction": "SHORT", "isEmulator": false })),
+        ]);
+        c.api.wallet_address = Some("0x1".into());
+        c.api.private_key = Some("k".into());
+        let errors = check_run_config(&c);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("two sub-accounts"));
+        c.strats.pop();
+        c.api.hedge_mode = Some(true);
+        assert_eq!(check_run_config(&c), ["Hyperliquid has no hedge mode: remove api.hedgeMode"]);
+    }
+
+    /// A paper strategy keeps a position of its own, on Hyperliquid too.
+    #[test]
+    fn paper_longs_and_shorts_share_a_coin_on_hyperliquid() {
+        let side = |d: &str, paper: bool| entry(serde_json::json!({ "direction": d, "isEmulator": paper }));
+        let mut c = bot("Hyperliquid", vec![side("LONG", true), side("SHORT", true)]);
+        assert!(check_run_config(&c).is_empty() && !c.requires_hedge_mode());
+        c.api.wallet_address = Some("0x1".into());
+        c.api.private_key = Some("k".into());
+        c.strats = vec![side("LONG", false), side("SHORT", true)];
+        assert!(check_run_config(&c).is_empty() && !c.requires_hedge_mode());
+        c.strats = vec![side("LONG", false), side("SHORT", false)];
+        assert!(check_run_config(&c)[0].contains("two sub-accounts") && c.requires_hedge_mode());
+    }
+
+    #[test]
+    fn hyperliquid_spot_is_for_paper_longs() {
+        let spot = |v: serde_json::Value| {
+            let mut e = entry(v);
+            e.market_type = "spot".into();
+            e
+        };
+        let long = || spot(serde_json::json!({ "direction": "LONG" }));
+        let mut c = bot("Hyperliquid", vec![long()]);
+        assert!(check_run_config(&c).is_empty(), "{:?}", check_run_config(&c));
+        c.strats = vec![spot(serde_json::json!({ "direction": "SHORT" }))];
+        assert_eq!(check_run_config(&c), ["strats[0]: a SHORT needs a perp market, spot can only be bought first"]);
+        c.strats = vec![long(), entry(serde_json::json!({}))];
+        assert_eq!(check_run_config(&c), ["Hyperliquid spot and perps need a bot each"]);
+        c.strats = vec![spot(serde_json::json!({ "direction": "LONG", "isEmulator": false }))];
+        assert!(check_run_config(&c).contains(&"strats[0]: Hyperliquid spot is for paper trading only".to_string()));
     }
 
     #[test]
@@ -2752,9 +3084,10 @@ mod run_config_tests {
 
     #[test]
     fn leverage_rules_are_included() {
-        let mut c = bot("Bybit", vec![entry(serde_json::json!({}))]);
+        let mut c = bot("OKX", vec![entry(serde_json::json!({}))]);
         c.api.leverage = Some(LeverageTarget::Fixed(10));
-        assert_eq!(check_run_config(&c), ["api.leverage is supported on Binance only (provider is Bybit)"]);
+        let e = check_run_config(&c);
+        assert!(e.iter().any(|e| e == "api.leverage is supported on Binance, Bybit and Hyperliquid only (provider is OKX)"), "{e:?}");
     }
 
     /// The CLI strips disabled entries before it checks, so a disabled entry

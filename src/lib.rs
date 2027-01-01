@@ -23,7 +23,7 @@ pub use strategy::*;
 pub use reader::{
     CloseReason, CoinStat, DailyFunding, DailyStat, PositionReader, StatsReader, StatsResponse,
     StatsSummary, StatusInfo, StatusReader, TradeFilter, TradePage, TradeReader, TradeReaderError,
-    TradeFill, TradeRow,
+    TradeFill, TradeRow, TradeMl, MlSummary, MlBucket, MlDay, MlStrategySum, MlReason, MlReader,
 };
 
 /// Entry point for self-contained strategy binaries.

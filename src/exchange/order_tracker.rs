@@ -28,6 +28,80 @@ pub struct EntryMetadata {
     /// *every* chase: quantity there is contracts, `size * price /
     /// contract_size`. `0.0` means "not known", never a real size.
     pub entry_qty: f64,
+    /// The order as it stood before the last chase edit. A venue that answers
+    /// an edit before it applies it (Bybit) can still fill the order at that
+    /// price, with these exits and ML sizes.
+    pub previous: Option<BeforeEdit>,
+    /// The ML size the order as the venue took it carries (its quantity over
+    /// the one without the model), set when a place or a chase edit is acked.
+    /// `None`: the model did not size it (×1).
+    pub ml_applied: Option<f64>,
+    /// The model's own size for the order when it was sized (the coin's cell
+    /// at the send or the chase, before a raise hold and `maxOrderUsd`), set
+    /// with `ml_applied`. `None`: the model did not size it.
+    pub ml_model: Option<f64>,
+}
+
+/// An entry as it stood before its last chase edit ([`EntryMetadata::previous`]).
+#[derive(Clone, Debug, Default)]
+pub struct BeforeEdit {
+    pub price: f64,
+    pub exits: Vec<ExitOrder>,
+    pub ml_applied: Option<f64>,
+    pub ml_model: Option<f64>,
+}
+
+impl EntryMetadata {
+    /// The venue took a chase edit to `price` (its new ML sizes are set after
+    /// this).
+    pub fn moved(&mut self, price: f64, exits: Vec<ExitOrder>) {
+        let was = std::mem::replace(&mut self.pending_exits, exits);
+        if !same_price(price, self.entry_price) {
+            self.previous = Some(BeforeEdit {
+                price: self.entry_price,
+                exits: was,
+                ml_applied: self.ml_applied,
+                ml_model: self.ml_model,
+            });
+        }
+        self.entry_price = price;
+    }
+
+    /// The order as it stood before the last edit, when a fill at
+    /// `order_price` is a fill at that price.
+    fn before_edit(&self, order_price: f64) -> Option<&BeforeEdit> {
+        self.previous.as_ref().filter(|b| self.filled_before_edit(order_price, b.price))
+    }
+
+    /// The ML size a fill of the order while it stood at `order_price`
+    /// carried: the one from before the last edit when it filled at that price.
+    pub fn ml_applied_at(&self, order_price: f64) -> Option<f64> {
+        self.before_edit(order_price).map_or(self.ml_applied, |b| b.ml_applied)
+    }
+
+    /// The model's own size at the sizing of the order a fill at
+    /// `order_price` filled, as [`Self::ml_applied_at`].
+    pub fn ml_model_at(&self, order_price: f64) -> Option<f64> {
+        self.before_edit(order_price).map_or(self.ml_model, |b| b.ml_model)
+    }
+
+    fn filled_before_edit(&self, order_price: f64, previous: f64) -> bool {
+        same_price(order_price, previous) && !same_price(order_price, self.entry_price)
+    }
+
+    /// The exits for a fill of the order while it stood at `order_price`: the
+    /// ones from before the last edit when it filled at that price.
+    pub fn take_exits(&mut self, order_price: f64) -> Vec<ExitOrder> {
+        let now = std::mem::take(&mut self.pending_exits);
+        match self.previous.take() {
+            Some(b) if self.filled_before_edit(order_price, b.price) => b.exits,
+            _ => now,
+        }
+    }
+}
+
+fn same_price(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * a.abs().max(b.abs())
 }
 
 /// In-memory order state manager. Tracks orders across all trading pairs.
@@ -385,6 +459,9 @@ mod tests {
             cum_filled_qty: 0.0,
             entry_price: 50000.0,
             entry_qty: 0.1,
+            previous: None,
+            ml_applied: None,
+            ml_model: None,
         };
         tracker.track_entry(order, meta);
 
@@ -392,6 +469,50 @@ mod tests {
         let got = tracker.get_entry_metadata("CLIENT-1").expect("metadata present");
         assert_eq!(got.slot.as_deref(), Some("_"));
         assert_eq!(got.entry_price, 50000.0);
+    }
+
+    /// MUTATION: always take `pending_exits`: RED.
+    #[test]
+    fn a_fill_at_the_price_before_the_edit_takes_the_exits_of_that_price() {
+        let exits = |id: &str| vec![ExitOrder { id: id.into(), price: 1.0, size: 1.0, kind: crate::strategy::ExitType::Limit, delay_ms: 0 }];
+        let id = |e: Vec<ExitOrder>| e.first().map(|e| e.id.clone());
+        let chased = || {
+            let mut m = EntryMetadata { entry_price: 100.0, pending_exits: exits("at100"), ..Default::default() };
+            m.moved(101.0, exits("at101"));
+            m
+        };
+        assert_eq!(id(chased().take_exits(100.0)).as_deref(), Some("at100"));
+        assert_eq!(id(chased().take_exits(101.0)).as_deref(), Some("at101"));
+        assert_eq!(id(chased().take_exits(0.0)).as_deref(), Some("at101"), "no order price: the last edit");
+
+        let mut m = chased();
+        m.moved(101.0, exits("resized"));
+        assert_eq!(m.previous.as_ref().map(|p| p.price), Some(100.0), "a new size at one price is no move");
+        m.moved(102.0, exits("at102"));
+        assert_eq!(id(m.take_exits(101.0)).as_deref(), Some("resized"));
+        assert!(m.take_exits(101.0).is_empty(), "taken once");
+    }
+
+    /// A fill at the price before the edit carried the ML sizes of then.
+    /// MUTATION: always read `ml_applied` or `ml_model`: RED.
+    #[test]
+    fn a_fill_at_the_price_before_the_edit_carries_the_ml_size_of_then() {
+        let mut m = EntryMetadata {
+            entry_price: 100.0,
+            ml_applied: Some(1.5),
+            ml_model: Some(1.5),
+            ..Default::default()
+        };
+        m.moved(101.0, Vec::new());
+        (m.ml_applied, m.ml_model) = (Some(0.5), Some(0.5));
+        let at = |m: &EntryMetadata, p: f64| (m.ml_applied_at(p), m.ml_model_at(p));
+        assert_eq!(at(&m, 100.0), (Some(1.5), Some(1.5)));
+        assert_eq!(at(&m, 101.0), (Some(0.5), Some(0.5)));
+        assert_eq!(at(&m, 0.0), (Some(0.5), Some(0.5)), "no order price: the last edit");
+        m.moved(101.0, Vec::new());
+        (m.ml_applied, m.ml_model) = (None, None);
+        assert_eq!(at(&m, 100.0), (Some(1.5), Some(1.5)), "a new size at one price is no move");
+        assert_eq!(at(&m, 101.0), (None, None));
     }
 
     #[test]

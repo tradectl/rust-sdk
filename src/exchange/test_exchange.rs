@@ -1,6 +1,6 @@
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 use async_trait::async_trait;
 use crate::types::{
     BookTicker, KlineData, MarketFees, MarketType, Order, OrderBookDepth, OrderRequest, OrderSide,
@@ -12,6 +12,7 @@ use crate::exchange::market_adapter::{
     BookTickerCallback, CallbackId, DepthCallback, ExchangeResult, KlineCallback, MarketAdapter,
     OrderUpdateCallback, TradeCallback,
 };
+use crate::exchange::errors::ExchangeApiError;
 
 pub struct TestExchangeConfig {
     pub market_type: MarketType,
@@ -54,6 +55,12 @@ pub struct TestExchange {
     kline_cbs: RwLock<HashMap<String, Vec<(CallbackId, KlineCallback)>>>,
     trade_cbs: RwLock<HashMap<String, Vec<(CallbackId, TradeCallback)>>>,
     order_update_cbs: RwLock<Vec<(CallbackId, OrderUpdateCallback)>>,
+    /// Answers for the next cancels, one each; empty: they go through.
+    cancel_refusals: Mutex<VecDeque<ExchangeApiError>>,
+    /// While set, no cancel is answered.
+    cancels_hang: AtomicBool,
+    /// The order id of every cancel asked for.
+    cancel_calls: Mutex<Vec<String>>,
 }
 
 impl TestExchange {
@@ -73,6 +80,9 @@ impl TestExchange {
             kline_cbs: RwLock::new(HashMap::new()),
             trade_cbs: RwLock::new(HashMap::new()),
             order_update_cbs: RwLock::new(Vec::new()),
+            cancel_refusals: Mutex::new(VecDeque::new()),
+            cancels_hang: AtomicBool::new(false),
+            cancel_calls: Mutex::new(Vec::new()),
         }
     }
 
@@ -177,6 +187,21 @@ impl TestExchange {
         drop(orders);
         self.notify_order_update(&order);
         Some(order)
+    }
+
+    /// Refuse the next cancels, one with each of `answers`: the orders rest on.
+    pub fn refuse_cancels(&self, answers: Vec<ExchangeApiError>) {
+        self.cancel_refusals.lock().unwrap().extend(answers);
+    }
+
+    /// Answer no cancel until this is called with `false`.
+    pub fn hang_cancels(&self, on: bool) {
+        self.cancels_hang.store(on, Ordering::SeqCst);
+    }
+
+    /// The order id of every cancel asked for so far, answered or not.
+    pub fn cancel_calls(&self) -> Vec<String> {
+        self.cancel_calls.lock().unwrap().clone()
     }
 
     /// Set balance directly.
@@ -408,6 +433,14 @@ impl MarketAdapter for TestExchange {
     }
 
     async fn cancel_order(&self, symbol: &str, order_id: &str) -> ExchangeResult<()> {
+        self.cancel_calls.lock().unwrap().push(order_id.to_string());
+        while self.cancels_hang.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let refused = self.cancel_refusals.lock().unwrap().pop_front();
+        if let Some(e) = refused {
+            return Err(e.into());
+        }
         let mut orders = self.open_orders.write().unwrap();
         if let Some(mut order) = orders.remove(order_id) {
             if order.symbol == symbol {
@@ -490,6 +523,7 @@ impl MarketAdapter for TestExchange {
     fn get_fees(&self) -> MarketFees {
         self.fees
     }
+    fn fees_for(&self, _symbol: &str) -> MarketFees { self.get_fees() }
 
     fn get_leverage(&self, symbol: &str) -> f64 {
         self.leverage_map

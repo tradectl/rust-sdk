@@ -93,6 +93,7 @@ pub struct BatchResult {
     /// Largest fall from a peak of closed-trade equity, in money.
     pub max_drawdown: f64,
     pub max_drawdown_pct: f64,
+    /// Sharpe and Sortino are per trade, of the returns after fees.
     pub sharpe_ratio: f64,
     pub sortino_ratio: f64,
     pub calmar_ratio: f64,

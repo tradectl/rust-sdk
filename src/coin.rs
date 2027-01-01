@@ -33,10 +33,12 @@ pub fn pair_coin(name: &str) -> Option<String> {
 
 /// The coin of a symbol, or of what a user typed for one, in upper case:
 /// `PEPE`, `pepe`, `$PEPE`, `PEPEUSDC`, `PEPE-USDT-SWAP`, `PEPEUSD_PERP` →
-/// `PEPE`. `1000PEPE` stays `1000PEPE` ([`lots_of`]). `None` when the text cannot be a coin; a bot's
+/// `PEPE`. `1000PEPE` stays `1000PEPE` ([`lots_of`]). A Hyperliquid market of
+/// a dex (`xyz:NVDA`) is the coin after it. `None` when the text cannot be a coin; a bot's
 /// name (`shot-alts`) is none.
 pub fn coin_of(text: &str) -> Option<String> {
-    let text = text.trim().trim_start_matches('$').to_uppercase();
+    let text = text.trim().trim_start_matches('$');
+    let text = on_dex(text).map_or(text, |(_, coin)| coin).to_uppercase();
     let mut parts = text.split(['-', '_', '/', ':']);
     let base = parts.next().unwrap_or_default();
     if base.is_empty() || !base.chars().all(char::is_alphanumeric) {
@@ -52,9 +54,86 @@ pub fn coin_of(text: &str) -> Option<String> {
     Some(cut.unwrap_or(base).to_string())
 }
 
+/// `xyz:NVDA` → `("xyz", "NVDA")`: a market somebody else runs on
+/// Hyperliquid. `BTC:USDT` is a pair in USDT.
+fn on_dex(symbol: &str) -> Option<(&str, &str)> {
+    let (dex, coin) = symbol.split_once(':')?;
+    let named = |s: &str| !s.is_empty() && s.chars().all(char::is_alphanumeric);
+    (named(dex) && named(coin) && !QUOTES.iter().any(|q| q.eq_ignore_ascii_case(coin))).then_some((dex, coin))
+}
+
+/// A typed symbol as the venues spell it: in capitals, but for the two things
+/// Hyperliquid writes small, a lot of a thousand (`kPEPE`) and the dex of a
+/// market (`xyz:NVDA`).
+pub fn spelled(symbol: &str) -> String {
+    let symbol = symbol.trim();
+    if let Some((dex, coin)) = on_dex(symbol) {
+        return format!("{}:{}", dex.to_lowercase(), spelled(coin));
+    }
+    match symbol.strip_prefix('k') {
+        Some(rest) if rest.len() > 1 && rest.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) => symbol.to_string(),
+        _ => symbol.to_uppercase(),
+    }
+}
+
+/// What a folder name cannot hold everywhere (Windows has no `:`), and what
+/// stands for it: Hyperliquid's `xyz:NVDA` and `PURR/USDC`.
+const FOLDER_CHARS: [(char, char); 2] = [(':', '~'), ('/', '+')];
+
+/// The folder name of a symbol's recordings. `None`: no symbol reads so.
+pub fn symbol_folder(symbol: &str) -> Option<String> {
+    let ok = |c: char| c.is_ascii_alphanumeric() || "_-@".contains(c) || FOLDER_CHARS.iter().any(|(s, _)| *s == c);
+    if symbol.is_empty() || symbol.len() > 32 || !symbol.chars().all(ok) {
+        return None;
+    }
+    Some(symbol.chars().map(|c| FOLDER_CHARS.iter().find(|(s, _)| *s == c).map_or(c, |(_, f)| *f)).collect())
+}
+
+/// The symbol of a folder, [`symbol_folder`] the other way.
+pub fn folder_symbol(folder: &str) -> Option<String> {
+    if folder.contains(|c| FOLDER_CHARS.iter().any(|(s, _)| *s == c)) {
+        return None;
+    }
+    let symbol: String = folder.chars().map(|c| FOLDER_CHARS.iter().find(|(_, f)| *f == c).map_or(c, |(s, _)| *s)).collect();
+    symbol_folder(&symbol).map(|_| symbol)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_symbols_folder_reads_back_as_the_symbol() {
+        for (symbol, folder) in [("xyz:NVDA", "xyz~NVDA"), ("@107", "@107"), ("PURR/USDC", "PURR+USDC"), ("BTCUSD_PERP", "BTCUSD_PERP")] {
+            assert_eq!(symbol_folder(symbol).as_deref(), Some(folder));
+            assert_eq!(folder_symbol(folder).as_deref(), Some(symbol));
+        }
+        for bad in ["", "..", "a b", "QU.SDT", "币安人生USDT"] {
+            assert_eq!((symbol_folder(bad), folder_symbol(bad)), (None, None), "{bad}");
+        }
+        assert_eq!(folder_symbol("xyz:NVDA"), None);
+    }
+
+    #[test]
+    fn a_symbol_is_spelled_as_its_venue_does() {
+        for (typed, want) in [
+            ("btcusdt", "BTCUSDT"), (" kPEPE ", "kPEPE"), ("kpepe", "KPEPE"), ("kava", "KAVA"), ("KAVA", "KAVA"), ("k", "K"),
+            ("xyz:NVDA", "xyz:NVDA"), ("XYZ:nvda", "xyz:NVDA"), ("hyna:kPEPE", "hyna:kPEPE"), ("btcusd_perp", "BTCUSD_PERP"),
+            ("@107", "@107"), ("purr/usdc", "PURR/USDC"), ("btc:usdt", "BTC:USDT"),
+        ] {
+            assert_eq!(spelled(typed), want, "{typed}");
+            assert_eq!(spelled(want), want, "{want} again");
+        }
+    }
+
+    #[test]
+    fn a_dexs_market_is_the_coin_after_the_dex() {
+        for (s, coin) in [("xyz:NVDA", "NVDA"), ("XYZ:NVDA", "NVDA"), ("xyz:EUR", "EUR"), ("hyna:kPEPE", "KPEPE"), ("para:BTCD", "BTCD"), ("BTC:USDT", "BTC")] {
+            assert_eq!(coin_of(s).as_deref(), Some(coin), "{s}");
+            assert_eq!(pair_coin(s).as_deref(), Some(coin), "{s}");
+        }
+        assert_eq!(coin_of("shot:my-bot"), None);
+    }
 
     #[test]
     fn every_form_of_a_pair_is_one_coin() {
