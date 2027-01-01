@@ -3,7 +3,7 @@
 //! v1 clients read one ordered channel of JSON strings, as before v0.2.8. v2
 //! clients read two channels of [`WireFrame`]s (lossless events, lossy ticks)
 //! and get a `State` built from the registries here on connect (design:
-//! `docs/versions/v0.2.8-s9-design.md` section 2). Nothing is serialized for a
+//! `docs/versions/v0.2/v0.2.8-s9-design.md` section 2). Nothing is serialized for a
 //! reader that is not connected.
 
 use std::collections::{BTreeMap, HashMap};

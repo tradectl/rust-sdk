@@ -35,7 +35,7 @@ the start token first. Also: `bot_id::check_at_start` (copy, move, other host), 
 (`StatusWriter`: one writer thread, never blocks the caller; with nothing to write it refreshes
 `updated_ms` once a minute until a terminal step, so a cut-off run says when it last ran), `delete::delete_stopped`,
 `exit` codes 73/75/76/77/78. Every function takes a `Home`; none reads the environment for it.
-Design: `docs/versions/v0.2.8-plan.md` section 10.
+Design: `docs/versions/v0.2/v0.2.8-plan.md` section 10.
 
 `status.json` fields are additive (`#[serde(default)]`): `previous` (`PrevEnd`, a last run
 that ended with no terminal step, for the cut-off alert and the Lab's banner; its `live` is that
